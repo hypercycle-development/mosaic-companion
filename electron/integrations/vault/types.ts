@@ -71,7 +71,7 @@ export interface VaultEntry {
  */
 export interface BoxContent {
   boxId: string;
-  entries: VaultEntry[];
+  entries: VaultEntryWithSource[];
 }
 
 /**
@@ -91,13 +91,58 @@ export interface BoxContent {
 export type BoxContentResult =
   | {
       state: "ok";
-      entries: VaultEntry[];
+      entries: VaultEntryWithSource[];
       /**
        * Whether the file on disk was in encrypted form. Carried through rather
        * than collapsed, because upgrade-on-open has to be gated on it: a box
        * already encrypted must not be re-sealed on every open, and a machine
-       * with no keychain must not rewrite legacy boxes in plaintext forever.
+       * with no keychain available must not rewrite legacy boxes in plaintext
+       * forever.
        */
       encrypted: boolean;
     }
   | { state: "unreadable"; reason: string };
+
+// =============================================================================
+// Vault Bucket Bridge — provenance types
+// =============================================================================
+
+/**
+ * Where a vault entry came from.
+ *
+ * A discriminated union, not an optional field, so that "no source recorded"
+ * and "source is the bridge" cannot be confused: `source` absent means the
+ * entry predates the bridge or was typed by hand, and code must not guess.
+ * `kind` is repeated from the source record so a reader can tell what a
+ * bucket was when the entry was copied, independent of what the publisher's
+ * manifest says now.
+ */
+export type VaultEntrySource =
+  | {
+      via: "bridge";
+      owner: string;
+      bucket: string;
+      kind: string;
+      /** The bucket item this entry was copied from — the re-import dedup key. */
+      itemId: string;
+      label?: string;
+    }
+  /**
+   * Proposal-approved entry (vault-proposal-workflow-design, WP1): the user
+   * approved an agent's proposal, and decideProposal wrote it through the
+   * normal addEntry path. Carries the proposing agent and the proposal id so
+   * the UI can show provenance and the queue can be traced.
+   */
+  | { via: "proposal"; agentId: string; proposalId: string }
+  | { via: "manual" };
+
+/**
+ * A vault entry that records where it came from.
+ *
+ * Optional, not defaulted: `source?` on VaultEntry means old entries and
+ * hand-typed entries simply lack the field, and `source?.via === "bridge"` is
+ * the only way to recognise bridge-copied content.
+ */
+export interface VaultEntryWithSource extends VaultEntry {
+  source?: VaultEntrySource;
+}

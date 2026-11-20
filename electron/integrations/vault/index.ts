@@ -10,8 +10,8 @@
 import { app } from "electron";
 import fs from "fs";
 import path from "path";
-import type { VaultBox, VaultConfig, VaultEntry, BoxContentResult } from "./types";
-import { openRecord, plaintextRecord } from "./crypto";
+import type { VaultBox, VaultConfig, VaultEntry, VaultEntryWithSource, BoxContentResult } from "./types";
+import { encryptionStatus, openRecord, sealEntries } from "./crypto";
 import { writeFileAtomic } from "../../utils/atomicWrite";
 
 // =============================================================================
@@ -307,29 +307,69 @@ function loadBoxContent(boxId: string): BoxContentResult {
     console.error("[Vault] Box content unreadable:", boxId, record.reason);
     return { state: "unreadable", reason: record.reason };
   }
-  return { state: "ok", entries: record.entries, encrypted: record.state === "encrypted" };
+
+  // Migrate-on-open: a legacy plaintext file is re-sealed in place, so the
+  // upgrade does not wait for the user to edit the box. The gate is the whole
+  // point — it runs only when the file is legacy-shaped AND encryption is
+  // genuinely `protected`. Without the status gate, a machine whose safeStorage
+  // is unavailable or `basic_text` rewrites every legacy box as plaintext on
+  // every open, forever: the file stays legacy-shaped, the condition never
+  // clears, and the rewrite is pure churn. A failed migration changes nothing:
+  // the file stays as it is and the next open tries again.
+  let migrated = false;
+  if (record.state === "legacy" && encryptionStatus() === "protected") {
+    const result = saveBoxContent(boxId, record.entries);
+    if (result.success) {
+      // Only counts as migrated if the write actually sealed: a fallback to
+      // plaintext leaves the file legacy-shaped, so the flag must stay false.
+      migrated = result.encrypted === true;
+      if (migrated) {
+        console.log("[Vault] Re-encrypted legacy box content:", boxId);
+      } else {
+        console.warn(
+          "[Vault] Encryption fell back to plaintext; legacy box content stays as it is:",
+          boxId,
+        );
+      }
+    } else {
+      console.warn(
+        "[Vault] Could not re-encrypt legacy box content; it stays plaintext until the next write:",
+        boxId,
+        result.error,
+      );
+    }
+  }
+
+  return {
+    state: "ok",
+    entries: record.entries,
+    encrypted: record.state === "encrypted" || migrated,
+  };
 }
 
 /**
  * Save a box's content to disk.
  *
  * Takes `(boxId, entries)` and not a `BoxContent`, deliberately: an object
+ * shaped like the file could be spread straight back into a write, bypassing
+ * every check this function performs. Exported for the Bucket Bridge (WP1),
+ * which is the one external caller allowed on the sealed write path —
+ * imported boxes are encrypted from their first write because they go
+ * through here, not around it.
  * parameter invites `{ ...content, enc }` at the call site, which would
  * serialise the plaintext entries into the same file as the ciphertext and
  * `JSON.stringify` would happily emit both. This signature makes that
  * unrepresentable — the function never receives an object it could spread.
  */
-function saveBoxContent(
+export function saveBoxContent(
   boxId: string,
-  entries: VaultEntry[],
-): { success: boolean; error?: string } {
+  entries: VaultEntryWithSource[],
+): { success: boolean; encrypted?: boolean; error?: string } {
   ensureContentDir();
   try {
-    // Plaintext for now; WP4 swaps this one call for `sealEntries`. The file
-    // shape has a single owner either way.
-    const record = plaintextRecord(boxId, entries);
+    const record = sealEntries(boxId, entries);
     writeFileAtomic(boxContentPath(boxId), record.json);
-    return { success: true };
+    return { success: true, encrypted: record.encrypted };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error("[Vault] Failed to save content for box:", boxId, msg);

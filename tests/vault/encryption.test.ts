@@ -19,7 +19,13 @@
 import assert from "assert";
 import fs from "fs";
 import path from "path";
-import { resetSafeStorage, resetUserData, userDataDir } from "../stubs/electron";
+import {
+  enableStubRoundTrip,
+  resetSafeStorage,
+  resetUserData,
+  safeStorage,
+  userDataDir,
+} from "../stubs/electron";
 import {
   addBox,
   addEntry,
@@ -400,6 +406,158 @@ check("updating and deleting a box under an unreadable config are refused", () =
   assert.equal(deleteBox(id).success, false);
   assert.equal(fs.readFileSync(vaultPath, "utf8"), "{ half a config");
   assert.equal(fs.existsSync(contentPath(id)), true, "content must survive a refused delete");
+});
+
+console.log("\nEncryption at rest — the write path (WP4)");
+
+check("a write seals box content when encryption is available", () => {
+  enableStubRoundTrip();
+  const id = makeBox();
+  addEntry(id, { content: "hunter2", label: "wifi" });
+
+  const raw = fs.readFileSync(contentPath(id), "utf8");
+  const onDisk = JSON.parse(raw);
+  assert.equal(typeof onDisk.enc, "string", "the file should carry an encrypted blob");
+  assert.equal(onDisk.entries, undefined, "plaintext entries must not reach the file");
+  assert.ok(!raw.includes("hunter2"), "the secret leaked into the file as plaintext");
+
+  const loaded = getBoxContent(id);
+  assert.equal(loaded.state, "ok");
+  assert.equal((loaded as { encrypted: boolean }).encrypted, true);
+  assert.equal(entriesOf(id)[0].content, "hunter2");
+  assert.equal(entriesOf(id)[0].label, "wifi");
+});
+
+check("a legacy plaintext file is re-sealed on open", () => {
+  enableStubRoundTrip();
+  const id = makeBox();
+  // A content file from before WP4: plaintext, legacy-shaped.
+  writeRaw(
+    id,
+    JSON.stringify({
+      boxId: id,
+      entries: [
+        { id: "entry-old", content: "from before the upgrade", createdAt: 1, updatedAt: 1 },
+      ],
+    }, null, 2),
+  );
+
+  const loaded = getBoxContent(id);
+  assert.equal(loaded.state, "ok");
+  assert.equal(
+    (loaded as { encrypted: boolean }).encrypted,
+    true,
+    "the open should have migrated the file",
+  );
+  assert.equal(entriesOf(id)[0].content, "from before the upgrade");
+
+  const onDisk = JSON.parse(fs.readFileSync(contentPath(id), "utf8"));
+  assert.equal(typeof onDisk.enc, "string", "the file should now be sealed");
+  assert.equal(onDisk.entries, undefined);
+});
+
+check("a legacy file is left alone when encryption is unavailable", () => {
+  safeStorage.isEncryptionAvailable = () => false;
+  const id = makeBox();
+  writeRaw(
+    id,
+    JSON.stringify({
+      boxId: id,
+      entries: [{ id: "e1", content: "kept plain", createdAt: 1, updatedAt: 1 }],
+    }),
+  );
+  const before = fs.readFileSync(contentPath(id), "utf8");
+
+  const loaded = getBoxContent(id);
+  assert.equal(loaded.state, "ok");
+  assert.equal((loaded as { encrypted: boolean }).encrypted, false);
+  assert.equal(entriesOf(id)[0].content, "kept plain");
+  assert.equal(
+    fs.readFileSync(contentPath(id), "utf8"),
+    before,
+    "the gate must not churn the file on every open",
+  );
+});
+
+if (process.platform === "linux") {
+  check("a legacy file is left alone when the backend only obfuscates", () => {
+    // `basic_text` reports isEncryptionAvailable() === true but only obfuscates;
+    // the status gate must treat it as not protected.
+    safeStorage.getSelectedStorageBackend = () => "basic_text";
+    const id = makeBox();
+    writeRaw(
+      id,
+      JSON.stringify({
+        boxId: id,
+        entries: [{ id: "e1", content: "still plain", createdAt: 1, updatedAt: 1 }],
+      }),
+    );
+    const before = fs.readFileSync(contentPath(id), "utf8");
+
+    const loaded = getBoxContent(id);
+    assert.equal(loaded.state, "ok");
+    assert.equal((loaded as { encrypted: boolean }).encrypted, false);
+    assert.equal(fs.readFileSync(contentPath(id), "utf8"), before);
+  });
+} else {
+  console.log("  skip  basic_text backend migration test — Linux only");
+}
+
+if (isRoot) {
+  console.log("  skip  a failed migration leaves the legacy file untouched — running as root");
+} else {
+  check("a failed migration leaves the legacy file untouched and readable", () => {
+    enableStubRoundTrip();
+    const id = makeBox();
+    writeRaw(
+      id,
+      JSON.stringify({
+        boxId: id,
+        entries: [{ id: "e1", content: "survives", createdAt: 1, updatedAt: 1 }],
+      }),
+    );
+    const before = fs.readFileSync(contentPath(id));
+
+    // Make the content *directory* unwritable so the re-seal cannot land.
+    fs.chmodSync(contentDir, 0o555);
+    try {
+      const loaded = getBoxContent(id);
+      assert.equal(loaded.state, "ok", "the read itself must still succeed");
+      assert.equal(entriesOf(id)[0].content, "survives");
+    } finally {
+      fs.chmodSync(contentDir, 0o755);
+    }
+    assert.deepEqual(
+      fs.readFileSync(contentPath(id)),
+      before,
+      "the file was modified despite the failed migration",
+    );
+  });
+}
+
+check("an undecryptable box stays byte-identical even through the real seal path", () => {
+  // The §8 risk, re-asserted through WP4: the file was sealed by this very
+  // module, then the keychain item disappears (restore-from-backup).
+  enableStubRoundTrip();
+  const id = makeBox();
+  addEntry(id, { content: "sealed by the app itself" });
+  const sealed = JSON.parse(fs.readFileSync(contentPath(id), "utf8"));
+  assert.ok(typeof sealed.enc === "string", "the box should have been sealed");
+
+  // The key is gone: decryption now fails no matter what is in the file.
+  safeStorage.decryptString = () => {
+    throw new Error("keychain item missing");
+  };
+  const digestBefore = fs.readFileSync(contentPath(id));
+  getBoxContent(id);
+  addEntry(id, { content: "attempt" });
+  updateEntry(id, "entry-1", { content: "attempt" });
+  deleteEntry(id, "entry-1");
+  assert.deepEqual(
+    fs.readFileSync(contentPath(id)),
+    digestBefore,
+    "an undecryptable box was modified",
+  );
 });
 
 console.log(`\n${passed} passed${process.exitCode ? ", WITH FAILURES" : ""}\n`);
