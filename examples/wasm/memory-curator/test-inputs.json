@@ -1,0 +1,316 @@
+{
+  "_readme": "Test-fixtures for memory-curator (fase 1A). Hver operasjon har 'valid' (normal sti), 'edge' (grensetilfelle) og 'expect' med forventninger avledet fra implementasjonen i src/index.ts. Kjør hvert case som { tool, input } gjennom samme runner som cron-explain. Alle ok()/err()-stier returnerer { data, ui, displayHint: 'display' }. Tallene er utregnet fra tokenizer/jaccard/keywordOverlap-matematikken i koden, ikke gjettet.",
+
+  "capture": {
+    "valid": {
+      "input": {
+        "candidates": [
+          {
+            "text": "Bug i WasmLauncher: feil i lasting av memory-curator.wasm. Må rettes før fase 1B.",
+            "source": "debugging-session"
+          },
+          {
+            "text": "Plan for fase 1B: steg 1 bygg wasm, steg 2 test gjennom WasmLauncher, steg 3 dokumenter i kunnskapsbasen.",
+            "source": "roadmap"
+          },
+          {
+            "text": "Husk å gjøre backup av mosaic-filer før større endringer.",
+            "source": "daily-note"
+          }
+        ],
+        "existingIds": ["doc-wasmlauncher-feil", "doc-fase-1b-plan"]
+      },
+      "expect": {
+        "count": 3,
+        "types": ["log", "plan", "todo"],
+        "notes": "Type-gjetning (ternary-kjeden i runCapture): kandidat 1 matcher /\\b(bug|feil)\\b/ → 'log'; kandidat 2 matcher /\\b(plan|fase|steg)\\b/ → 'plan'; kandidat 3 matcher /\\b(husk|gjør)\\b/ → 'todo'. Tokenizer inkluderer æøå: 'rettes', 'før', 'gjøre', 'større' er gyldige tokens; 'må' og 'av' (2 tegn) filtreres bort (length > 2). Keywords er topp 8 etter frekvens. Kandidat 1: bug, wasmlauncher, feil, lasting, memory, curator, wasm, rettes. Kandidat 2: 'steg' (frekvens 3) først; deretter plan, for, fase, bygg, wasm, test, gjennom. Kandidat 3: husk, gjøre, backup, mosaic, filer, før, større, endringer. duplicateWarnings = eksisterende id-er som inneholder et keyword som delstreng: kandidat 1 → ['doc-wasmlauncher-feil'] ('feil' ⊂ id-en); kandidat 2 → begge ('wasm' ⊂ 'doc-wasmlauncher-feil', 'plan' og 'fase' ⊂ 'doc-fase-1b-plan'); kandidat 3 → []. UI: heading 'Capture: 3 proposal(s)', tabell, warning-alert 'Possible duplicates', info-alert om at capture bare foreslår."
+      }
+    },
+    "edge": {
+      "input": {
+        "candidates": [{ "text": "ab" }]
+      },
+      "expect": {
+        "count": 1,
+        "notes": "Grensetilfelle: token 'ab' filtreres bort (length > 2 kreves) → suggestedKeywords = [] → duplicateWarnings [] via guarden keywords.length > 0. suggestedSummary = 'ab' (ingen ellipsis, length ≤ 200). suggestedType = 'notes' (intet vokabular matcher). Ingen warning-alert i UI."
+      }
+    }
+  },
+
+  "consolidate": {
+    "valid": {
+      "input": {
+        "docs": [
+          {
+            "id": "doc-wasm-bygg-a",
+            "keywords": ["wasm", "bygg", "extism"],
+            "summary": "Bygging av wasm-moduler med extism-js PDK og npm run build.",
+            "content": "Wasm-modulene bygges med extism-js PDK. npm run build produserer .wasm-filen."
+          },
+          {
+            "id": "doc-wasm-bygg-b",
+            "keywords": ["wasm", "bygg", "extism"],
+            "summary": "Bygging av wasm-moduler med extism-js PDK og npm run build.",
+            "content": "Wasm-modulene bygges med extism-js PDK og npm run build."
+          },
+          {
+            "id": "doc-hage-prosjekt",
+            "keywords": ["hage", "tomater"],
+            "summary": "Plan for tomatbeden i hagen denne sesongen.",
+            "content": "Tomater i hagen: vanning og gjødsling."
+          }
+        ],
+        "threshold": 0.6
+      },
+      "expect": {
+        "count": 1,
+        "score": 0.93,
+        "sharedKeywords": ["wasm", "bygg", "extism"],
+        "notes": "doc-wasm-bygg-a: 14 unike tokens; doc-wasm-bygg-b: 12 unike tokens, alle delmengde av a → jaccard t = 12/14 ≈ 0.857. keywordOverlap k = 3/3 = 1.0. similarity = max(0.857, 0.5·0.857 + 0.5·1.0) = 0.929 → avrundet 0.93 ≥ 0.6 → merge foreslått. doc-hage-prosjekt deler null tokens og null keywords → similarity 0 → ingen merge. UI: tabell 'Pairs above similarity 0.6' med score '0.93', note 'Merge proposal only'."
+      }
+    },
+    "edge": {
+      "input": {
+        "docs": [
+          { "id": "doc-tom", "keywords": [], "summary": "", "content": "" },
+          { "id": "doc-tom-2", "keywords": [], "summary": "", "content": "" }
+        ],
+        "threshold": 0.6
+      },
+      "expect": {
+        "count": 0,
+        "notes": "Grensetilfelle: jaccard på tomme token-sett returnerer 0 (guard a.size === 0 && b.size === 0), keywordOverlap returnerer 0 (guard tom keyword-liste) → similarity 0 < 0.6 → ingen merges. UI viser info-alert 'No pairs reached similarity 0.6. Nothing to merge.'"
+      }
+    }
+  },
+
+  "link": {
+    "valid": {
+      "input": {
+        "docs": [
+          {
+            "id": "doc-kanal-arkitektur",
+            "keywords": ["kanal", "arkitektur", "mosaic"],
+            "summary": "Kanal-arkitekturen i MosAIc kobler agenter via meldinger."
+          },
+          {
+            "id": "doc-kanal-meldinger",
+            "keywords": ["kanal", "meldinger"],
+            "summary": "Meldinger sendes mellom agenter gjennom kanaler."
+          },
+          {
+            "id": "doc-oppskrift",
+            "keywords": ["mat", "middag"],
+            "summary": "Enkel middag med fiskekaker og kålrotstappe."
+          }
+        ],
+        "minScore": 0.25
+      },
+      "expect": {
+        "count": 1,
+        "score": 0.5,
+        "reason": "shared keywords",
+        "notes": "doc-kanal-arkitektur ↔ doc-kanal-meldinger: keywordOverlap = 1 felles ('kanal') / min(3,2) = 0.5. jaccard: 7 unike tokens hver, 2 felles ('meldinger', 'agenter') → t = 2/12 ≈ 0.167. score = max(0.5, 0.167) = 0.5 ≥ 0.25 → link med reason 'shared keywords' (k >= t). doc-oppskrift deler ingenting → ingen link. UI-tabell 'Connections at or above 0.25' med Strength '0.5'."
+      }
+    },
+    "edge": {
+      "input": {
+        "docs": [
+          { "id": "doc-a", "keywords": ["x"], "summary": "aaa bbb" },
+          { "id": "doc-b", "keywords": ["y"], "summary": "ccc ddd" }
+        ],
+        "minScore": 0.5
+      },
+      "expect": {
+        "count": 0,
+        "notes": "Grensetilfelle: keywordOverlap = 0 (ingen felles), jaccard = 0 (ingen felles tokens) → ingen links. UI viser info-alert 'No connections at or above 0.5.'"
+      }
+    }
+  },
+
+  "prune": {
+    "valid": {
+      "input": {
+        "docs": [
+          {
+            "id": "doc-gammel-notat",
+            "summary": "Gammelt notat fra fjoråret om prosjektplanlegging.",
+            "updatedAt": "2024-01-15T10:00:00Z"
+          },
+          {
+            "id": "doc-ny-notat",
+            "summary": "Ferskt notat om test-fixtures.",
+            "updatedAt": "2099-01-01T00:00:00Z"
+          },
+          {
+            "id": "doc-stor-logg",
+            "summary": "Veldig stor loggfil som bør splittes.",
+            "size": 25000
+          },
+          {
+            "id": "doc-uten-dato",
+            "summary": "Notat uten updatedAt-felt."
+          }
+        ],
+        "staleBefore": "2025-01-01T00:00:00Z",
+        "largeSize": 20000
+      },
+      "expect": {
+        "stale": ["doc-gammel-notat"],
+        "large": ["doc-stor-logg"],
+        "notes": "doc-gammel-notat: updatedAt 2024-01-15 < cutoff 2025-01-01 → stale med reason 'not updated since 2025-01-01T00:00:00Z'. doc-ny-notat: 2099 > cutoff → ikke stale. doc-stor-logg: size 25000 > 20000 → oversized. doc-uten-dato: ingen updatedAt → hoppes over i stale-sjekken (guard: d.updatedAt må finnes); size = d.size ?? content.length → begge mangler → 0 → ikke oversized. Output-data ekkoer staleBefore og largeSize. UI-tabell med kind 'stale' og 'oversized' + warning-alert 'Prune only proposes'."
+      }
+    },
+    "edge": {
+      "input": {
+        "docs": [{ "id": "doc-uansett", "summary": "Uavhengig av dato." }],
+        "staleBefore": "ikke-en-dato"
+      },
+      "expect": {
+        "error": true,
+        "notes": "Grensetilfelle: new Date('ikke-en-dato').getTime() = NaN → tidlig err()-retur med melding '\"staleBefore\" is not a valid ISO date: ikke-en-dato'. UI viser error-alert. Verifiserer err()-kontrakten: data.error + displayHint 'display'."
+      }
+    }
+  },
+
+  "promote": {
+    "valid": {
+      "input": {
+        "docs": [
+          {
+            "id": "doc-kjerne-arkitektur",
+            "keywords": ["arkitektur", "mosaic", "kjerne"],
+            "summary": "Dette er en grundig og substantiv oppsummering av kjernearkitekturen i MosAIc som dekker kanaler, agenter og orkestrering.",
+            "updatedAt": "2024-06-01T00:00:00Z",
+            "content": "Langt innhold: Del 1 om kanaler og meldingsformater. Del 2 om agentregistrering og livssyklus. Del 3 om orkestrering og planlegging. Del 4 om feilhaandtering og retry. Del 5 om timeouts og avbrudd. Del 6 om sandboxing og WASM. Del 7 om gatekeeper-regler. Del 8 om audit-spor og logging. Del 9 om bucket-lagring. Del 10 om webviews og UI. Del 11 om addon-manifest. Del 12 om installasjon og deaktivering. Del 13 om MCP-klienten. Del 14 om verktoykjoring. Del 15 om cron-planlegging. Del 16 om kunnskapssok. Del 17 om vault-kryptering. Del 18 om nokkelhandtering. Del 19 om backup. Del 20 om veien videre."
+          },
+          {
+            "id": "doc-liten-notis",
+            "keywords": ["notis"],
+            "summary": "Kort notis.",
+            "content": "Lite innhold."
+          },
+          {
+            "id": "doc-allerede-permanent",
+            "keywords": ["arkitektur", "mosaic", "kjerne"],
+            "summary": "Allerede i permanent lager — skal ekskluderes fra kandidater.",
+            "updatedAt": "2024-06-01T00:00:00Z",
+            "content": "Mer innhold: Kapittel A om planlegging og prioritering. Kapittel B om gjennomforing. Kapittel C om evaluering. Kapittel D om laering. Kapittel E om justering. Kapittel F om rapportering. Kapittel G om oppfolging. Kapittel H om avslutning. Kapittel I om overlevering. Kapittel J om arkivering. Kapittel K om gjenbruk. Kapittel L om forbedring. Kapittel M om dokumentasjon. Kapittel N om testing. Kapittel O om utrulling. Kapittel P om vedlikehold. Kapittel Q om stotte. Kapittel R om sikkerhet."
+          }
+        ],
+        "alreadyPermanent": ["doc-allerede-permanent"],
+        "minSignal": 3
+      },
+      "expect": {
+        "candidates": ["doc-kjerne-arkitektur"],
+        "notes": "doc-kjerne-arkitektur: 3 keywords (+1), summary > 80 tegn (+1), updatedAt over en uke gammel (+1), content > 500 tegn (+1) → signal 4 ≥ 3 → kandidat med fire reasons. doc-liten-notis: 1 keyword, kort summary, ingen updatedAt, kort content → signal 0 → ikke kandidat. doc-allerede-permanent: ville fått signal 4, men ekskluderes av alreadyPermanent-guard (continue). UI-tabell 'Vault promotion candidates (user must approve)'."
+      }
+    },
+    "edge": {
+      "input": {
+        "docs": [
+          {
+            "id": "doc-grense",
+            "keywords": ["a", "b", "c"],
+            "summary": "Åtti tegn er nøyaktig lengden på denne setningen, som treffer grensen i sjekken.",
+            "updatedAt": "2099-01-01T00:00:00Z",
+            "content": "Innhold for grensetilfelle: seksjon én om datainnsamling. Seksjon to om validering. Seksjon tre om transformasjon. Seksjon fire om lagring. Seksjon fem om sok. Seksjon seks om indeksering. Seksjon sju om uttrekk. Seksjon åtte om visning. Seksjon ni om eksport. Seksjon ti om import. Seksjon elleve om synkronisering. Seksjon tolv om konfliktlosning. Seksjon tretten om versjonering. Seksjon fjorten om sletting. Seksjon femten om gjenoppretting. Seksjon seksten om arkivering. Seksjon sytten om metadata. Seksjon atten om rettigheter."
+          }
+        ],
+        "minSignal": 3
+      },
+      "expect": {
+        "candidates": [],
+        "notes": "Grensetilfelle: 3 keywords (+1), content over 500 tegn (+1), updatedAt i fremtiden → age negativ → ingen stabilitetspoeng. Summary er nøyaktig 80 tegn → length > 80 er false → ingen summary-poeng. Signal = 2 < 3 → ingen kandidater. UI viser info-alert 'No docs reached signal 3.'"
+      }
+    }
+  },
+
+  "audit": {
+    "valid": {
+      "input": {
+        "docs": [
+          { "id": "doc-ok-1", "keywords": ["a"], "summary": "Fint dokument.", "size": 100 },
+          { "id": "doc-ok-2", "keywords": ["b"], "summary": "Annet dokument.", "size": 100 },
+          { "id": "doc-ok-3", "keywords": ["c"], "summary": "Tredje dokument.", "size": 100 },
+          { "id": "doc-ok-4", "keywords": ["d"], "summary": "Fjerde dokument.", "size": 100 },
+          { "id": "doc-ok-5", "keywords": ["e"], "summary": "Femte dokument.", "size": 100 },
+          { "id": "doc-enorm", "keywords": ["f"], "summary": "Enorm logg.", "size": 3000 },
+          { "id": "doc-dup-a", "keywords": ["g"], "summary": "  Bygging av wasm-moduler.  ", "size": 100 },
+          { "id": "doc-dup-b", "keywords": ["h"], "summary": "bygging av wasm-moduler.", "size": 100 },
+          { "id": "doc-ingen-summary", "keywords": ["i"], "content": "Har innhold men mangler summary.", "size": 90 },
+          { "id": "doc-tom", "keywords": [], "summary": "", "content": "" }
+        ]
+      },
+      "expect": {
+        "findings": [
+          "duplicate-summary (warning): doc-dup-a og doc-dup-b — summary sammenlignes trimmet og lowercase",
+          "missing-summary (warning): doc-ingen-summary, doc-tom",
+          "missing-keywords (info)",
+          "size-outlier (warning): doc-enorm — nonzero sizes = [100×5, 3000, 100, 100, 90], mean = 421.1, 5×mean = 2105.6 < 3000 → flagges",
+          "empty-doc (error): doc-tom — docText() tom → severity 'error'"
+        ],
+        "notes": "Alle fem sjekk-typene utløses i én kjøring. stale-90d utløses IKKE (ingen updatedAt i fremtiden... merk: ingen updatedAt i det hele tatt → stale-sjekken hopper over alle). errorCount = 1 (empty-doc), warnCount = 3 (duplicate-summary, missing-summary, size-outlier). UI: heading 'Audit: 10 docs, 1 error(s), 3 warning(s)', findings-tabell."
+      }
+    },
+    "edge": {
+      "input": {
+        "docs": [
+          { "id": "doc-frisk-1", "keywords": ["a"], "summary": "Fint dokument.", "size": 100 },
+          { "id": "doc-frisk-2", "keywords": ["b"], "summary": "Annet dokument.", "size": 100 },
+          { "id": "doc-frisk-3", "keywords": ["c"], "summary": "Tredje dokument.", "size": 100 },
+          { "id": "doc-frisk-4", "keywords": ["d"], "summary": "Fjerde dokument.", "size": 100 }
+        ]
+      },
+      "expect": {
+        "findings": [],
+        "notes": "Grensetilfelle: fire friske docs, ingen duplikater, alle har summary og keywords, ingen updatedAt (stale-sjekken hopper over), sizes [100,100,100,100] → mean 100, ingen doc > 500 → ingen findings. UI viser success-alert 'No issues found in the provided docs.' og data.errorCount = 0, warnCount = 0."
+      }
+    }
+  },
+
+  "inject": {
+    "valid": {
+      "input": {
+        "candidates": [
+          { "id": "doc-wasm-bygg", "score": 0.9, "summary": "Bygging av wasm-moduler med extism-js PDK.", "keywords": ["wasm", "bygg"], "type": "notes" },
+          { "id": "doc-kanal-ark", "score": 0.7, "summary": "Kanal-arkitekturen i MosAIc kobler agenter.", "keywords": ["kanal"], "type": "notes" },
+          { "id": "doc-lav-score", "score": 0.1, "summary": "Lite relevant notat." }
+        ],
+        "tokenBudget": 1000,
+        "maxDocs": 10,
+        "minScore": 0.5
+      },
+      "expect": {
+        "count": 2,
+        "selectedIds": ["doc-wasm-bygg", "doc-kanal-ark"],
+        "omittedIds": ["doc-lav-score"],
+        "omittedReasons": ["score 0.1 < minScore 0.5"],
+        "estimatedTokens": 22,
+        "contextBlockContains": ["[doc-wasm-bygg] (notes) score=0.9", "[doc-kanal-ark] (notes) score=0.7", "keywords: wasm, bygg"],
+        "notes": "doc-lav-score filtreres bort (0.1 < 0.5). De to andre velges i score-synkende rekkefølge. Token-estimat: 42 tegn → ceil(42/4)=11, 43 tegn → ceil(43/4)=11 → totalt 22 av 1000. contextBlock har [id] headere og keywords-linje. UI: 'Inject: 2 selected, 1 omitted'."
+      }
+    },
+    "edge": {
+      "input": {
+        "candidates": [
+          { "id": "doc-a", "score": 0.9, "summary": "Kort tekst en." },
+          { "id": "doc-b", "score": 0.8, "summary": "Kort tekst to." },
+          { "id": "doc-c", "score": 0.7, "summary": "Kort tekst tre." }
+        ],
+        "tokenBudget": 8,
+        "maxDocs": 5,
+        "minScore": 0
+      },
+      "expect": {
+        "count": 2,
+        "selectedIds": ["doc-a", "doc-b"],
+        "omittedIds": ["doc-c"],
+        "omittedReasons": ["token budget exceeded (4 > 0 remaining)"],
+        "estimatedTokens": 8,
+        "contextBlockContains": ["[doc-a]", "[doc-b]", "score=0.9", "score=0.8"],
+        "notes": "Grensetilfelle: hver summary på 14 tegn → ceil(14/4) = 4 tokens. doc-a velges (4/8 brukt). doc-b: 4 + 4 > 8 er false → velges også (8/8 brukt). doc-c: 8 + 4 > 8 → omitted med reason 'token budget exceeded (4 > 0 remaining)'. selected = [doc-a, doc-b], omitted = [doc-c]. UI: heading 'Inject: 2 selected, 1 omitted', info-alert 'Estimated 8 of 8 tokens used.'"
+      }
+    }
+  }
+}
