@@ -18,6 +18,14 @@ import type {
   WakeRequest,
 } from "./types.js";
 import type { MemorySearchManager } from "../memory/types.js";
+import {
+  curateCandidates,
+  formatMemoryContext,
+  resultsToCuratorCandidates,
+  type CuratorCandidate,
+  type CuratorCaller,
+  type InjectParams,
+} from "../memory/inject.js";
 import { requestHeartbeatNow, setHeartbeatWakeHandler } from "./wake.js";
 
 // All surface forms of the HEARTBEAT_OK acknowledgement token
@@ -40,12 +48,28 @@ export type HeartbeatDeliverFn = (
 ) => Promise<void>;
 export type HeartbeatEventListener = (evt: HeartbeatEvent) => void;
 
+export type KnowledgeRetriever = (
+  query: string,
+  maxResults: number,
+  agentId: string,
+) => Promise<CuratorCandidate[]>;
+
 export type HeartbeatRunnerOptions = {
   agents: HeartbeatAgentConfig[];
   onReply: HeartbeatReplyFn;
   onDeliver: HeartbeatDeliverFn;
   onEvent?: HeartbeatEventListener;
   memory?: MemorySearchManager;
+  /** Retrieves Knowledge Index candidates; results are curated before injection. */
+  knowledgeRetriever?: KnowledgeRetriever;
+  /**
+   * Optional Memory Curator transport (memory/inject.ts contract).
+   * When set, retrieved chunks are curated by the memory-curator WASM tool
+   * before injection. Any failure degrades to the naive block below.
+   */
+  curator?: CuratorCaller;
+  /** Tuning for the curator call (defaults come from INJECT_DEFAULTS). */
+  curatorParams?: InjectParams;
 };
 
 export type HeartbeatRunner = {
@@ -127,7 +151,15 @@ export function startHeartbeatRunner(
       cfg.prompt ??
       "Check HEARTBEAT.md for pending tasks. If nothing needs attention, reply HEARTBEAT_OK.";
 
-    const prompt = await buildPromptWithMemory(basePrompt, cfg, opts.memory);
+    const prompt = await buildPromptWithMemory(
+      basePrompt,
+      cfg,
+      opts.memory,
+      opts.curator,
+      opts.curatorParams,
+      opts.knowledgeRetriever,
+      agentId,
+    );
 
     let rawReply: string | null = null;
     try {
@@ -203,34 +235,96 @@ export function startHeartbeatRunner(
 }
 
 /**
- * Search memory and prepend a ## Recalled Memory block to the prompt.
- * No-ops silently if memory is unavailable or the search returns nothing.
+ * Retrieve SQLite and Knowledge Index candidates independently.
+ * All Knowledge content must pass through the Memory Curator before injection.
  */
 async function buildPromptWithMemory(
   base: string,
   cfg: HeartbeatConfig,
   memory: MemorySearchManager | undefined,
+  curator?: CuratorCaller,
+  curatorParams?: InjectParams,
+  knowledgeRetriever?: KnowledgeRetriever,
+  agentId = "main",
 ): Promise<string> {
-  if (!memory || !cfg.memorySearch) return base;
+  if (!cfg.memorySearch) return base;
 
   const ms = cfg.memorySearch;
   const query = ms.query ?? "pending tasks actions reminders";
   const maxResults = ms.maxResults ?? 5;
   const maxChars = ms.maxInjectedChars ?? 2000;
 
-  let chunks: Awaited<ReturnType<MemorySearchManager["search"]>>;
-  try {
-    chunks = await memory.search(query, { maxResults });
-  } catch {
-    return base;
+  let chunks: Awaited<ReturnType<MemorySearchManager["search"]>> = [];
+  if (memory) {
+    try {
+      // FTS5 uses AND semantics, so search each query term independently.
+      const sqliteQueries = [...new Set(
+        query.split(/\s+/).map((q) => q.trim()).filter(Boolean),
+      )];
+
+      const results = await Promise.all(
+        sqliteQueries.map((q) => memory.search(q, { maxResults })),
+      );
+
+      // Deduplicate identical chunks and retain their highest score.
+      const unique = new Map<string, (typeof chunks)[number]>();
+      for (const result of results.flat()) {
+        const key = `${result.path}:${result.startLine}:${result.endLine}`;
+        const existing = unique.get(key);
+        if (!existing || result.score > existing.score) {
+          unique.set(key, result);
+        }
+      }
+
+      chunks = [...unique.values()]
+        .sort((a, b) => b.score - a.score)
+        .slice(0, maxResults);
+    } catch (err) {
+      console.warn("[Heartbeat] SQLite memory search failed:", err);
+    }
   }
 
-  if (!chunks.length) return base;
+  let knowledgeCandidates: CuratorCandidate[] = [];
+  if (knowledgeRetriever) {
+    try {
+      knowledgeCandidates = await knowledgeRetriever(query, maxResults, agentId);
+    } catch (err) {
+      console.warn("[Heartbeat] Knowledge retrieval failed:", err);
+    }
+  }
 
+  const sqliteCandidates = resultsToCuratorCandidates(chunks);
+  const allCandidates = [...sqliteCandidates, ...knowledgeCandidates];
+  console.info(
+    `[Heartbeat] Memory candidates: sqlite=${sqliteCandidates.length}, knowledge=${knowledgeCandidates.length}, total=${allCandidates.length}`,
+  );
+
+  if (allCandidates.length === 0) return base;
+
+  // Curator is the only path for Knowledge content injection.
+  if (curator) {
+    const curated = await curateCandidates(allCandidates, curator, {
+      ...curatorParams,
+      tokenBudget: curatorParams?.tokenBudget ?? maxChars,
+    });
+    if (curated.ok) {
+      const selectedKnowledge = curated.output.selected.filter(
+        (item) => item.id.startsWith("knowledge:"),
+      ).length;
+      console.info(
+        `[Heartbeat] Curator inject: selected=${curated.output.selected.length}, selectedKnowledge=${selectedKnowledge}, omitted=${curated.output.omitted.length}, estimatedTokens=${curated.output.estimatedTokens}`,
+      );
+      const block = formatMemoryContext(curated.contextBlock);
+      return block ? `${block}\\n\\n---\\n\\n${base}` : base;
+    }
+  }
+
+  // Fail-soft fallback: preserve the existing SQLite-only behavior.
+  // Never inject Knowledge content without successful curation.
   const lines: string[] = [];
   let chars = 0;
   for (const c of chunks) {
-    const block = `### ${c.source} (score ${c.score.toFixed(2)})\n${c.snippet}`;
+    const block = `### ${c.source} (score ${c.score.toFixed(2)})\\n${c.snippet}`;
     if (chars + block.length > maxChars) break;
     lines.push(block);
     chars += block.length + 1;
@@ -238,8 +332,8 @@ async function buildPromptWithMemory(
 
   if (!lines.length) return base;
 
-  const memoryBlock = `## Recalled Memory\n\n${lines.join("\n\n")}`;
-  return `${memoryBlock}\n\n---\n\n${base}`;
+  const memoryBlock = `## Recalled Memory\\n\\n${lines.join("\\n\\n")}`;
+  return `${memoryBlock}\\n\\n---\\n\\n${base}`;
 }
 
 /**

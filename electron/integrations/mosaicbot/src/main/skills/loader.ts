@@ -7,6 +7,7 @@
 // overwrite earlier ones by skill name.
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -143,6 +144,35 @@ function extractFrontmatter(content: string): Record<string, string> | null {
   return out;
 }
 
+/**
+ * Locate the bundled-skills directory across dev and packaged layouts.
+ *
+ * The main process is bundled to `dist/main/main.js`, so `__dirname` is
+ * `<project>/dist/main` in dev and `<app>.asar/dist/main` when packaged —
+ * the old single `__dirname/../../bundled-skills` guess therefore pointed at
+ * a directory that existed in neither layout and no bundled skill ever loaded.
+ */
+export function resolveBundledSkillsDir(): string {
+  const candidates = [
+    // Packaged: electron-packager copies the source tree to Contents/Resources
+    process.resourcesPath
+      ? path.join(process.resourcesPath, "bundled-skills")
+      : null,
+    // Repo root (also resolves inside the asar when bundled-skills ships there)
+    path.join(__dirname, "../../bundled-skills"),
+    // Dev: from dist/main back to the integration's own bundled skills.
+    // Deliberately __dirname-based so it does not depend on the process cwd.
+    path.join(__dirname, "../../electron/integrations/mosaicbot/bundled-skills"),
+    path.join(
+      process.cwd(),
+      "electron/integrations/mosaicbot/bundled-skills",
+    ),
+    path.join(__dirname, "../../../../bundled-skills"),
+  ].filter((d): d is string => Boolean(d));
+
+  return candidates.find((dir) => existsSync(dir)) ?? candidates[0];
+}
+
 /** Return default skill source directories for an Electron app. */
 export function defaultSkillSources(
   appDir: string,
@@ -150,7 +180,7 @@ export function defaultSkillSources(
 ): SkillSource[] {
   return [
     // Bundled with the app binary (lowest precedence)
-    { dir: path.join(__dirname, "../../bundled-skills"), source: "bundled" },
+    { dir: resolveBundledSkillsDir(), source: "bundled" },
     // User-managed skills
     { dir: path.join(appDir, "skills"), source: "managed" },
     // Workspace-local skills (highest precedence)

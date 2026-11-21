@@ -524,10 +524,15 @@ export class SqliteMemoryManager implements MemorySearchManager {
     const seen = new Set<string>();
     const ws = this.cfg.workspaceDir;
 
-    const add = (abs: string, rel: string) => {
-      if (!seen.has(abs)) {
-        seen.add(abs);
+    const add = async (abs: string, rel: string): Promise<void> => {
+      try {
+        const stat = await fs.stat(abs);
+        const identity = `${stat.dev}:${stat.ino}`;
+        if (seen.has(identity)) return;
+        seen.add(identity);
         results.push({ absPath: abs, relPath: rel });
+      } catch {
+        /* file disappeared or is unreadable */
       }
     };
 
@@ -536,7 +541,7 @@ export class SqliteMemoryManager implements MemorySearchManager {
       const abs = path.join(ws, name);
       try {
         await fs.access(abs);
-        add(abs, name);
+        await add(abs, name);
       } catch {
         /* not found */
       }
@@ -733,7 +738,7 @@ function resolveConfig(cfg: BuiltinMemoryConfig): ResolvedConfig {
 async function walkMd(
   dir: string,
   relPrefix: string,
-  add: (abs: string, rel: string) => void,
+  add: (abs: string, rel: string) => Promise<void>,
 ): Promise<void> {
   try {
     for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
@@ -741,7 +746,7 @@ async function walkMd(
       if (entry.isDirectory()) {
         await walkMd(path.join(dir, entry.name), rel, add);
       } else if (entry.isFile() && entry.name.endsWith(".md")) {
-        add(path.join(dir, entry.name), rel);
+        await add(path.join(dir, entry.name), rel);
       }
     }
   } catch {

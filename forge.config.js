@@ -75,7 +75,13 @@ export default {
             /\.env\.local$/,
         ],
         extraResource: [
-            'config/gmail-credentials.json'
+            'config/gmail-credentials.json',
+            // Bundled skills must stay real files outside the asar: the
+            // packager's `ignore` drops every .md (SKILL.md included) and the
+            // loader resolves them from process.resourcesPath in packaged apps.
+            // The basename is preserved, so this lands as
+            // Contents/Resources/bundled-skills/.
+            'electron/integrations/mosaicbot/bundled-skills'
         ],
         protocols: [
             {

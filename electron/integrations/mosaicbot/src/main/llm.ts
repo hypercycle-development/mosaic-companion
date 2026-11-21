@@ -75,7 +75,7 @@ export async function callActiveLLM(
       case "custom":
         return await callOpenAI(agent, [{ role: "user", content: prompt }], systemPrompt);
       case "gemini":
-        return await callGemini(agent, [{ role: "user", content: prompt }]);
+        return await callGemini(agent, [{ role: "user", content: prompt }], systemPrompt);
       case "ollama":
         return await callOllama(agent, [{ role: "user", content: prompt }], systemPrompt);
       case "hypercycle":
@@ -102,6 +102,7 @@ async function callClaude(
   const body: Record<string, unknown> = {
     model: agent.model,
     max_tokens: agent.maxTokens ?? 1024,
+    temperature: agent.temperature ?? 0.7,
     messages,
   };
   if (systemPrompt) body.system = systemPrompt;
@@ -157,7 +158,11 @@ async function callOpenAI(
   return data.choices[0].message.content;
 }
 
-async function callGemini(agent: AgentConfig, messages: Message[]): Promise<string> {
+async function callGemini(
+  agent: AgentConfig,
+  messages: Message[],
+  systemPrompt?: string,
+): Promise<string> {
   const baseUrl = agent.baseUrl ?? "https://generativelanguage.googleapis.com";
   const url = `${baseUrl}/v1beta/models/${agent.model}:generateContent?key=${agent.apiKey}`;
 
@@ -171,6 +176,7 @@ async function callGemini(agent: AgentConfig, messages: Message[]): Promise<stri
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       contents,
+      ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
       generationConfig: {
         maxOutputTokens: agent.maxTokens ?? 1024,
         temperature: agent.temperature ?? 0.7,
