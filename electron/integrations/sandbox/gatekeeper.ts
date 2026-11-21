@@ -9,7 +9,7 @@
  * the same policy class can be used by a proxy handler — zero rewrite of rules.
  */
 
-import { resolve, normalize } from "path";
+import { resolve, normalize, sep } from "path";
 import type {
   GatekeeperPolicy,
   GatekeeperDecision,
@@ -33,6 +33,9 @@ export class ManifestGatekeeperPolicy implements GatekeeperPolicy {
 
   /** Audit log (in-memory for now, Chronicle integration later) */
   private auditLog: AuditEntry[] = [];
+
+  /** Oldest entries are dropped when the audit log exceeds this bound. */
+  private static readonly MAX_AUDIT_LOG = 1000;
 
   /** Register a tool's manifest for policy enforcement */
   registerTool(manifest: ToolManifest): void {
@@ -95,10 +98,14 @@ export class ManifestGatekeeperPolicy implements GatekeeperPolicy {
     // Resolve and normalize the requested path
     const resolvedPath = normalize(resolve(filePath));
 
-    // Check path traversal — the resolved path must start with an allowed prefix
+    // Check path traversal — the resolved path must sit under an allowed prefix.
+    // The separator guard stops /foo/bar from matching /foo/barbaz/...
     const isAllowed = allowedPaths.some((allowed) => {
       const resolvedAllowed = normalize(resolve(allowed));
-      return resolvedPath.startsWith(resolvedAllowed);
+      return (
+        resolvedPath === resolvedAllowed ||
+        resolvedPath.startsWith(resolvedAllowed + sep)
+      );
     });
 
     if (!isAllowed) {
@@ -136,6 +143,13 @@ export class ManifestGatekeeperPolicy implements GatekeeperPolicy {
 
   logDecision(entry: AuditEntry): void {
     this.auditLog.push(entry);
+    if (this.auditLog.length > ManifestGatekeeperPolicy.MAX_AUDIT_LOG) {
+      // Drop the oldest entries so the log stays bounded
+      this.auditLog.splice(
+        0,
+        this.auditLog.length - ManifestGatekeeperPolicy.MAX_AUDIT_LOG,
+      );
+    }
     const icon = entry.action === "ALLOW" ? "✅" : "🚫";
     console.log(
       `[Gatekeeper] ${icon} ${entry.action} ${entry.type}:${entry.resource} for tool "${entry.toolId}"` +
@@ -183,7 +197,10 @@ export interface HostFunctionContext {
 export interface WasmHostFunctions {
   /**
    * Make an HTTP request (goes through Gatekeeper).
-   * Tool calls this → Gatekeeper checks domain → request is made or denied.
+   * Tool calls this → Gatekeeper check → request is made or denied.
+   * Redirects are followed manually and every hop is re-checked against the
+   * domain allowlist, so an allowlisted server cannot bounce the request to
+   * an unapproved host.
    */
   http_request: (
     ctx: HostFunctionContext,
@@ -203,8 +220,11 @@ export interface WasmHostFunctions {
    * Persist an input value back to the host's encrypted store.
    * Validates the key is declared in the manifest. Updates the
    * in-session Map so subsequent read_input calls see the new value.
+   * Returns an ack string ("ok") so the guest can confirm the write
+   * landed — host function throws kill the entire WASM call, so a
+   * normal return value is the only safe confirmation channel.
    */
-  write_input: (ctx: HostFunctionContext, key: string, value: string) => void;
+  write_input: (ctx: HostFunctionContext, key: string, value: string) => string;
 
   /**
    * Log a message (append-only, goes to Chronicle).
@@ -249,63 +269,157 @@ export function createHostFunctions(
       headers: string,
       body: string,
     ): Promise<string> {
-      // Parse domain from URL
-      let domain: string;
-      try {
-        const parsed = new URL(url);
-        domain = parsed.hostname;
-      } catch {
-        const entry: AuditEntry = {
+      // Redirect safety: fetch follows redirects on its own, which would let an
+      // allowlisted server bounce the request to a host that is NOT in the
+      // allowlist (api.example.com → 302 → evil.example.net) and hand the
+      // unapproved host's data straight to the tool. We therefore follow
+      // redirects manually and re-run the Gatekeeper check on every hop.
+      const MAX_REDIRECTS = 5;
+      const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+      /** Audit a DENY decision, then throw — host throws kill the WASM call. */
+      const deny = (resource: string, reason: string): never => {
+        policy.logDecision({
           timestamp: new Date().toISOString(),
           toolId,
-          resource: url,
+          resource,
           action: "DENY",
-          reason: "Invalid URL",
+          reason,
           type: "domain",
-        };
-        policy.logDecision(entry);
-        throw new Error(`Invalid URL: "${url}"`);
-      }
-
-      // Check domain allowlist
-      const decision = policy.checkDomain(toolId, domain);
-      const entry: AuditEntry = {
-        timestamp: new Date().toISOString(),
-        toolId,
-        resource: domain,
-        action: decision.allowed ? "ALLOW" : "DENY",
-        reason: decision.reason,
-        type: "domain",
+        });
+        throw new Error(reason);
       };
-      policy.logDecision(entry);
 
-      if (!decision.allowed) {
-        throw new Error(`Domain denied: ${decision.reason}`);
-      }
+      /** Audit + allowlist-check one hop; throws on denied domains. */
+      const checkHop = (target: URL): void => {
+        const decision = policy.checkDomain(toolId, target.hostname);
+        policy.logDecision({
+          timestamp: new Date().toISOString(),
+          toolId,
+          resource: target.hostname,
+          action: decision.allowed ? "ALLOW" : "DENY",
+          reason: decision.reason,
+          type: "domain",
+        });
+        if (!decision.allowed) {
+          throw new Error(`Domain denied: ${decision.reason}`);
+        }
+      };
 
-      // Make the actual request (YOUR code, on the host)
+      // Parse and validate the initial URL
+      let currentUrl: URL;
       try {
-        const parsedHeaders = headers ? JSON.parse(headers) : {};
-        const response = await fetch(url, {
-          method: method || "GET",
-          headers: {
-            "Content-Type": "application/json",
-            ...parsedHeaders,
-          },
-          body: method !== "GET" && body ? body : undefined,
-          signal: AbortSignal.timeout(30_000),
-        });
+        currentUrl = new URL(url);
+        if (currentUrl.protocol !== "http:" && currentUrl.protocol !== "https:") {
+          deny(url, `Invalid URL scheme: "${currentUrl.protocol}"`);
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Invalid URL scheme")) throw err;
+        deny(url, `Invalid URL: "${url}"`);
+      }
+      checkHop(currentUrl);
 
-        const responseBody = await response.text();
-        return JSON.stringify({
-          status: response.status,
-          headers: Object.fromEntries(response.headers.entries()),
-          body: responseBody,
-        });
+      // Request parameters, rewritten as redirects demand
+      let currentMethod = (method || "GET").toUpperCase();
+      let currentBody = method !== "GET" && body ? body : undefined;
+      let parsedHeaders: Record<string, string>;
+      try {
+        parsedHeaders = headers ? JSON.parse(headers) : {};
       } catch (err) {
         throw new Error(
           `HTTP request failed: ${err instanceof Error ? err.message : String(err)}`,
         );
+      }
+
+      for (let hop = 0; ; hop++) {
+        if (hop > MAX_REDIRECTS) {
+          throw new Error(`Too many redirects (more than ${MAX_REDIRECTS})`);
+        }
+
+        let response: Response;
+        try {
+          response = await fetch(currentUrl, {
+            method: currentMethod,
+            headers: {
+              "Content-Type": "application/json",
+              ...parsedHeaders,
+            },
+            body: currentMethod !== "GET" ? currentBody : undefined,
+            redirect: "manual",
+            signal: AbortSignal.timeout(30_000),
+          });
+        } catch (err) {
+          throw new Error(
+            `HTTP request failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+
+        // Opaque-redirect responses (browser-style fetch) hide the Location
+        // header, so a redirect could not be verified — refuse rather than
+        // silently return a status-0 response.
+        if (response.status === 0 || response.type === "opaqueredirect") {
+          throw new Error(
+            "HTTP request failed: redirect could not be followed safely (opaque redirect)",
+          );
+        }
+
+        if (!REDIRECT_STATUSES.has(response.status)) {
+          const responseBody = await response.text();
+          return JSON.stringify({
+            status: response.status,
+            headers: Object.fromEntries(response.headers.entries()),
+            body: responseBody,
+          });
+        }
+
+        // 3xx without a Location header — nothing to follow, return as-is
+        const location = response.headers.get("location");
+        if (!location) {
+          const responseBody = await response.text();
+          return JSON.stringify({
+            status: response.status,
+            headers: Object.fromEntries(response.headers.entries()),
+            body: responseBody,
+          });
+        }
+
+        // Resolve relative Location values against the current URL
+        let nextUrl: URL;
+        try {
+          nextUrl = new URL(location, currentUrl);
+        } catch {
+          throw new Error(`Invalid redirect location: "${location}"`);
+        }
+        if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+          throw new Error(`Invalid redirect scheme: "${nextUrl.protocol}"`);
+        }
+        // The next hop must be allowlisted too — throws (and audits) if not
+        checkHop(nextUrl);
+
+        // Browsers strip credential headers when a redirect crosses origins;
+        // mirror that so an allowlisted server cannot bounce the tool's
+        // Authorization/Cookie to a different (even allowlisted) host.
+        if (nextUrl.origin !== currentUrl.origin) {
+          for (const key of Object.keys(parsedHeaders)) {
+            const lower = key.toLowerCase();
+            if (lower === "authorization" || lower === "cookie") {
+              delete parsedHeaders[key];
+            }
+          }
+        }
+
+        // 303 always downgrades to GET; 301/302 downgrade non-GET to GET
+        // (browser behaviour); 307/308 preserve method and body.
+        if (
+          response.status === 303 ||
+          ((response.status === 301 || response.status === 302) &&
+            currentMethod !== "GET" &&
+            currentMethod !== "HEAD")
+        ) {
+          currentMethod = "GET";
+          currentBody = undefined;
+        }
+        currentUrl = nextUrl;
       }
     },
 
@@ -322,7 +436,7 @@ export function createHostFunctions(
     },
 
     // ─── DATA: persist a value back to the host's encrypted store ───
-    write_input(_ctx: HostFunctionContext, key: string, value: string): void {
+    write_input(_ctx: HostFunctionContext, key: string, value: string): string {
       // Only allow keys declared in the manifest
       if (!manifest.inputs?.[key]) {
         throw new Error(`Input key "${key}" is not declared in manifest`);
@@ -333,6 +447,8 @@ export function createHostFunctions(
       if (onWriteInput) {
         onWriteInput(toolId, key, value);
       }
+      // Ack so the guest can confirm the write landed
+      return "ok";
     },
 
     // ─── LOGGING: append-only output → Chronicle ───

@@ -90,12 +90,28 @@ export function broadcastAddonEvent(
  * nothing should ever get the addon (or any) preload by accident.
  */
 export function installWebviewAttachGuards(win: BrowserWindow): void {
+  // Ids pushed by will-attach-webview, consumed by did-attach-webview. This is
+  // NOT treated as a trusted FIFO: will-attach gives no webContents handle, so
+  // a plain webview attaching in between, or an addon attach that never
+  // reaches did-attach, can shift the queue. did-attach therefore re-derives
+  // the id from the guest's own `mosaic-addon://<id>/...` URL — the same URL
+  // class will-attach already validated — and only registers when the two
+  // agree. A mismatched head is dropped and skipped, so a wrong webContents is
+  // never registered under an addon identity (fail closed).
   const pendingAttach: string[] = [];
 
   win.webContents.on("will-attach-webview", (event, webPreferences, params) => {
     if (params.src?.startsWith(ADDON_PROTOCOL_PREFIX)) {
-      const id = new URL(params.src).host;
-      if (!isAddonActivated(id)) {
+      let id: string;
+      try {
+        id = new URL(params.src).host;
+      } catch {
+        // Renderer-controlled src; a malformed URL must not throw in the main
+        // process. Refuse the attach entirely.
+        event.preventDefault();
+        return;
+      }
+      if (!id || !isAddonActivated(id)) {
         event.preventDefault();
         return;
       }
@@ -110,8 +126,28 @@ export function installWebviewAttachGuards(win: BrowserWindow): void {
   });
 
   win.webContents.on("did-attach-webview", (_event, wc) => {
+    // The guest URL is the only per-webContents evidence available here. A
+    // non-addon webview (empty/external URL) consumes nothing from the queue.
+    let urlHost: string | undefined;
+    try {
+      const url = new URL(wc.getURL());
+      if (url.protocol === "mosaic-addon:") urlHost = url.host;
+    } catch {
+      urlHost = undefined;
+    }
+    if (!urlHost) return;
+
+    // Skip stale heads from aborted addon attaches until the head matches
+    // this webview's own URL host.
+    while (pendingAttach.length > 0 && pendingAttach[0] !== urlHost) {
+      const stale = pendingAttach.shift();
+      console.warn(`[addons/webviews] Discarding stale pending attach for "${stale}" (guest URL host is "${urlHost}")`);
+    }
     const id = pendingAttach.shift();
-    if (!id) return;
+    if (!id || id !== urlHost) {
+      console.warn(`[addons/webviews] Refusing to register webContents ${wc.id}: no pending attach matching "${urlHost}"`);
+      return;
+    }
     // The addon webview's `persist:addon:<id>` partition is its own Session
     // object — protocol.handle() on the module-level `protocol` import only
     // ever reaches session.defaultSession, so without this the guest can

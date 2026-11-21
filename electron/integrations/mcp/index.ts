@@ -8,9 +8,9 @@
  * - Forwarding MCPClient events to the renderer
  */
 
-import { BrowserWindow, ipcMain } from "electron";
+import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { MCPClient } from "./MCPClient";
-import { MCPPluginManager } from "./plugin";
+import { MCPPluginManager, validateMCPPlugin } from "./plugin";
 import type { MCPServerConfig } from "./MCPClient";
 
 // =============================================================================
@@ -21,6 +21,25 @@ const mcpClient = new MCPClient({ debug: true });
 const pluginManager = new MCPPluginManager();
 
 let mainWindow: BrowserWindow | null = null;
+let trustedRendererId: number | null = null;
+let isAgentAllowed: ((agentId: string, serverName: string) => boolean) | null = null;
+
+export function setAuthorizationPolicy(
+  rendererId: number,
+  policy: (agentId: string, serverName: string) => boolean,
+): void {
+  trustedRendererId = rendererId;
+  isAgentAllowed = policy;
+}
+
+function isTrustedRenderer(event: IpcMainInvokeEvent): boolean {
+  return (
+    trustedRendererId !== null &&
+    event.sender.id === trustedRendererId &&
+    event.senderFrame !== null &&
+    event.senderFrame === event.sender.mainFrame
+  );
+}
 
 /** Called from main.ts after the window is created */
 export function setMainWindow(win: BrowserWindow): void {
@@ -34,6 +53,15 @@ export function setMainWindow(win: BrowserWindow): void {
 export async function initPlugins(): Promise<void> {
   const plugins = pluginManager.list().filter((p) => p.autoConnect);
   for (const plugin of plugins) {
+    const validationError = validateMCPPlugin(plugin);
+    if (validationError) {
+      console.error(
+        `[MCP] Auto-connect skipped for invalid plugin "${plugin.name}":`,
+        validationError,
+      );
+      continue;
+    }
+
     try {
       await mcpClient.connect({
         name: plugin.name,
@@ -109,25 +137,46 @@ mcpClient.on("resources-changed", ({ server }) => {
 // IPC Handlers — Server Management
 // =============================================================================
 
-ipcMain.handle("mcp:connect", async (_event, config: MCPServerConfig) => {
-  try {
-    await mcpClient.connect(config);
-    return { success: true };
-  } catch (error) {
-    return { success: false, error: (error as Error).message };
-  }
-});
+ipcMain.handle(
+  "mcp:connect",
+  async (event: IpcMainInvokeEvent, config: MCPServerConfig) => {
+    if (!isTrustedRenderer(event)) {
+      return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+    }
 
-ipcMain.handle("mcp:disconnect", async (_event, serverName: string) => {
-  try {
-    await mcpClient.disconnect(serverName);
-    return { success: true };
-  } catch (error) {
-    return { success: false, error: (error as Error).message };
-  }
-});
+    const validationError = validateMCPPlugin(config);
+    if (validationError) {
+      return { success: false, error: validationError };
+    }
 
-ipcMain.handle("mcp:list-servers", () => {
+    try {
+      await mcpClient.connect(config);
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: (error as Error).message };
+    }
+  },
+);
+
+ipcMain.handle(
+  "mcp:disconnect",
+  async (event: IpcMainInvokeEvent, serverName: string) => {
+    if (!isTrustedRenderer(event)) {
+      return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+    }
+    try {
+      await mcpClient.disconnect(serverName);
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: (error as Error).message };
+    }
+  },
+);
+
+ipcMain.handle("mcp:list-servers", (event: IpcMainInvokeEvent) => {
+  if (!isTrustedRenderer(event)) {
+    throw new Error("FORBIDDEN: Untrusted renderer");
+  }
   return mcpClient.getServers();
 });
 
@@ -138,11 +187,36 @@ ipcMain.handle("mcp:list-servers", () => {
 ipcMain.handle(
   "mcp:call-tool",
   async (
-    _event,
+    event: IpcMainInvokeEvent,
     serverName: string,
     toolName: string,
     args: Record<string, unknown>,
+    agentId?: string,
   ) => {
+    if (!isTrustedRenderer(event)) {
+      return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+    }
+
+    if (
+      typeof serverName !== "string" || !serverName.trim() ||
+      typeof toolName !== "string" || !toolName.trim() ||
+      !args || typeof args !== "object" || Array.isArray(args)
+    ) {
+      return { success: false, error: "INVALID_REQUEST: Invalid MCP tool request" };
+    }
+
+    // Calls without an agent ID are reserved for trusted, user-initiated MCP UI actions.
+    if (agentId !== undefined) {
+      if (
+        typeof agentId !== "string" ||
+        !agentId.trim() ||
+        !isAgentAllowed ||
+        !isAgentAllowed(agentId, serverName)
+      ) {
+        return { success: false, error: "FORBIDDEN: Agent is not allowed to use this MCP server" };
+      }
+    }
+
     try {
       const result = await mcpClient.callTool(serverName, toolName, args);
       return { success: true, result };
@@ -152,14 +226,20 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("mcp:list-tools", async (_event, serverName: string) => {
-  try {
-    const tools = await mcpClient.listTools(serverName);
-    return { success: true, tools };
-  } catch (error) {
-    return { success: false, error: (error as Error).message };
-  }
-});
+ipcMain.handle(
+  "mcp:list-tools",
+  async (event: IpcMainInvokeEvent, serverName: string) => {
+    if (!isTrustedRenderer(event)) {
+      return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+    }
+    try {
+      const tools = await mcpClient.listTools(serverName);
+      return { success: true, tools };
+    } catch (error) {
+      return { success: false, error: (error as Error).message };
+    }
+  },
+);
 
 // =============================================================================
 // IPC Handlers — Resource Operations
@@ -167,7 +247,10 @@ ipcMain.handle("mcp:list-tools", async (_event, serverName: string) => {
 
 ipcMain.handle(
   "mcp:read-resource",
-  async (_event, serverName: string, uri: string) => {
+  async (event: IpcMainInvokeEvent, serverName: string, uri: string) => {
+    if (!isTrustedRenderer(event)) {
+      return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+    }
     try {
       const result = await mcpClient.readResource(serverName, uri);
       return { success: true, result };
@@ -177,7 +260,10 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("mcp:list-resources", async (_event, serverName: string) => {
+ipcMain.handle("mcp:list-resources", async (event: IpcMainInvokeEvent, serverName: string) => {
+  if (!isTrustedRenderer(event)) {
+    return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+  }
   try {
     const resources = await mcpClient.listResources(serverName);
     return { success: true, resources };
@@ -193,11 +279,14 @@ ipcMain.handle("mcp:list-resources", async (_event, serverName: string) => {
 ipcMain.handle(
   "mcp:get-prompt",
   async (
-    _event,
+    event: IpcMainInvokeEvent,
     serverName: string,
     promptName: string,
     args: Record<string, string>,
   ) => {
+    if (!isTrustedRenderer(event)) {
+      return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+    }
     try {
       const result = await mcpClient.getPrompt(serverName, promptName, args);
       return { success: true, result };
@@ -207,7 +296,10 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("mcp:list-prompts", async (_event, serverName: string) => {
+ipcMain.handle("mcp:list-prompts", async (event: IpcMainInvokeEvent, serverName: string) => {
+  if (!isTrustedRenderer(event)) {
+    return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+  }
   try {
     const prompts = await mcpClient.listPrompts(serverName);
     return { success: true, prompts };
@@ -220,17 +312,20 @@ ipcMain.handle("mcp:list-prompts", async (_event, serverName: string) => {
 // IPC Handlers — Plugin Management
 // =============================================================================
 
-ipcMain.handle("mcp:reload-plugins", () => {
+ipcMain.handle("mcp:reload-plugins", (event: IpcMainInvokeEvent) => {
+  if (!isTrustedRenderer(event)) throw new Error("FORBIDDEN: Untrusted renderer");
   pluginManager.reload();
 });
 
-ipcMain.handle("mcp:list-plugins", () => {
+ipcMain.handle("mcp:list-plugins", (event: IpcMainInvokeEvent) => {
+  if (!isTrustedRenderer(event)) throw new Error("FORBIDDEN: Untrusted renderer");
   return pluginManager.list();
 });
 
 ipcMain.handle(
   "mcp:add-plugin",
-  (_event, plugin: Omit<import("./plugin").MCPPlugin, "id">) => {
+  (event: IpcMainInvokeEvent, plugin: Omit<import("./plugin").MCPPlugin, "id">) => {
+    if (!isTrustedRenderer(event)) throw new Error("FORBIDDEN: Untrusted renderer");
     return pluginManager.add(plugin);
   },
 );
@@ -238,19 +333,24 @@ ipcMain.handle(
 ipcMain.handle(
   "mcp:update-plugin",
   (
-    _event,
+    event: IpcMainInvokeEvent,
     id: string,
     updates: Partial<Omit<import("./plugin").MCPPlugin, "id">>,
   ) => {
+    if (!isTrustedRenderer(event)) throw new Error("FORBIDDEN: Untrusted renderer");
     return pluginManager.update(id, updates);
   },
 );
 
-ipcMain.handle("mcp:remove-plugin", (_event, id: string) => {
+ipcMain.handle("mcp:remove-plugin", (event: IpcMainInvokeEvent, id: string) => {
+  if (!isTrustedRenderer(event)) throw new Error("FORBIDDEN: Untrusted renderer");
   return pluginManager.remove(id);
 });
 
-ipcMain.handle("mcp:connect-plugin", async (_event, id: string) => {
+ipcMain.handle("mcp:connect-plugin", async (event: IpcMainInvokeEvent, id: string) => {
+  if (!isTrustedRenderer(event)) {
+    return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+  }
   const plugin = pluginManager.get(id);
   if (!plugin) return { success: false, error: `Plugin "${id}" not found` };
   try {
@@ -269,7 +369,10 @@ ipcMain.handle("mcp:connect-plugin", async (_event, id: string) => {
   }
 });
 
-ipcMain.handle("mcp:disconnect-plugin", async (_event, id: string) => {
+ipcMain.handle("mcp:disconnect-plugin", async (event: IpcMainInvokeEvent, id: string) => {
+  if (!isTrustedRenderer(event)) {
+    return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+  }
   const plugin = pluginManager.get(id);
   if (!plugin) return { success: false, error: `Plugin "${id}" not found` };
   try {
@@ -299,9 +402,14 @@ function requireOsServer(): string {
 }
 
 /** Status of the OS role: which plugin holds it and whether it's connected */
-ipcMain.handle("os:status", () => {
+ipcMain.handle("os:status", (event: IpcMainInvokeEvent) => {
+  if (!isTrustedRenderer(event)) {
+    throw new Error("FORBIDDEN: Untrusted renderer");
+  }
+
   const plugin = pluginManager.byRole("os");
   if (!plugin) return { configured: false, connected: false };
+
   return {
     configured: true,
     connected: mcpClient.isConnected(plugin.name),
@@ -311,7 +419,15 @@ ipcMain.handle("os:status", () => {
 });
 
 /** List all tools exposed by the OS plugin */
-ipcMain.handle("os:list-tools", async () => {
+ipcMain.handle("os:list-tools", async (event: IpcMainInvokeEvent) => {
+  if (!isTrustedRenderer(event)) {
+    return {
+      success: false,
+      error: "FORBIDDEN: Untrusted renderer",
+      tools: [],
+    };
+  }
+
   try {
     const serverName = requireOsServer();
     const tools = await mcpClient.listTools(serverName);
@@ -322,13 +438,31 @@ ipcMain.handle("os:list-tools", async () => {
 });
 
 /**
- * Call any tool on the OS plugin.
- * The renderer doesn't need to know which MCP server backs this —
- * it just calls os:call with the tool name and args.
+ * Call a tool on the OS plugin.
+ * This route is reserved for trusted renderer UI actions.
+ * Agent calls must use mcp:call-tool with agent authorization.
  */
 ipcMain.handle(
   "os:call",
-  async (_event, toolName: string, args: Record<string, unknown> = {}) => {
+  async (
+    event: IpcMainInvokeEvent,
+    toolName: string,
+    args: Record<string, unknown> = {},
+  ) => {
+    if (!isTrustedRenderer(event)) {
+      return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+    }
+
+    if (
+      typeof toolName !== "string" ||
+      !toolName.trim() ||
+      !args ||
+      typeof args !== "object" ||
+      Array.isArray(args)
+    ) {
+      return { success: false, error: "INVALID_REQUEST: Invalid OS tool request" };
+    }
+
     try {
       const serverName = requireOsServer();
       const result = await mcpClient.callTool(serverName, toolName, args);

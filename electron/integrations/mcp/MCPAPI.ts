@@ -120,8 +120,9 @@ export const mcpAPI = {
     serverName: string,
     toolName: string,
     args: Record<string, unknown>,
+    agentId?: string,
   ): Promise<MCPResult<MCPToolResult>> => {
-    return ipcRenderer.invoke("mcp:call-tool", serverName, toolName, args);
+    return ipcRenderer.invoke("mcp:call-tool", serverName, toolName, args, agentId);
   },
 
   listTools: (serverName: string): Promise<MCPResult<{ tools: MCPTool[] }>> => {

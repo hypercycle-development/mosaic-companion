@@ -156,13 +156,9 @@ export class MCPClient extends EventEmitter {
 
     this.log(`Connecting to ${name} via STDIO: ${command} ${args.join(" ")}`);
 
-    const mergedEnv = Object.fromEntries(
-      Object.entries({ ...process.env, ...(env ?? {}) }).filter(
-        ([, v]) => v !== undefined,
-      ),
-    ) as Record<string, string>;
-
-    const transport = new StdioClientTransport({ command, args, env: mergedEnv });
+    // Let the MCP SDK provide its restricted default environment.
+    // Only explicitly configured plugin variables are added.
+    const transport = new StdioClientTransport({ command, args, env });
     return this._connectWithTransport(
       name,
       { name, transport: "stdio", command, args, env },

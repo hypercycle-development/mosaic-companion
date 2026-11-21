@@ -12,6 +12,7 @@ import { app } from "electron";
 import fs from "fs";
 import path from "path";
 import { getErrorMessage } from "../utils";
+import { writeFileAtomic } from "../utils/atomicWrite";
 import type { AddonManifest, ManifestBucketsConfig, UpdateCheckMode } from "./manifest";
 import { findIn, type WithdrawalRecord } from "./withdrawal";
 
@@ -218,12 +219,11 @@ function normalizeBucketFields(): void {
   }
 }
 
-/** Atomic write: temp file → rename (prevents partial reads on crash). */
+/** Atomic write: temp file → fsync → rename (prevents partial reads on
+ * crash, and survives power loss unlike plain write-then-rename). */
 function saveAddonState(): { success: boolean; error?: string } {
   try {
-    const tmpPath = `${addonStatePath}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), "utf8");
-    fs.renameSync(tmpPath, addonStatePath);
+    writeFileAtomic(addonStatePath, JSON.stringify(state, null, 2));
     return { success: true };
   } catch (error) {
     console.error("[addons/state] Failed to save addon-state.json:", getErrorMessage(error));

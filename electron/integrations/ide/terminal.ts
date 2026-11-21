@@ -6,7 +6,20 @@ type IPty = ptyModule.IPty;
 
 const terminals = new Map<string, IPty>();
 let nextId = 1;
+let trustedRendererId: number | null = null;
 
+export function setTerminalAuthorization(rendererId: number): void {
+  trustedRendererId = rendererId;
+}
+
+function isTrustedRenderer(event: IpcMainInvokeEvent): boolean {
+  return (
+    trustedRendererId !== null &&
+    event.sender.id === trustedRendererId &&
+    event.senderFrame !== null &&
+    event.senderFrame === event.sender.mainFrame
+  );
+}
 function getMainWindow(): BrowserWindow | null {
   const wins = BrowserWindow.getAllWindows();
   return wins.length > 0 ? wins[0] : null;
@@ -22,7 +35,10 @@ function getDefaultShell(): string {
 export function registerTerminalHandlers(): void {
   ipcMain.handle(
     "ide:pty:create",
-    async (_e: IpcMainInvokeEvent, cwd: string): Promise<{ success: boolean; id?: string; error?: string }> => {
+    async (event: IpcMainInvokeEvent, cwd: string): Promise<{ success: boolean; id?: string; error?: string }> => {
+      if (!isTrustedRenderer(event)) {
+        return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+      }
       try {
         const id = `term-${nextId++}`;
         const shell = getDefaultShell();
@@ -66,7 +82,10 @@ export function registerTerminalHandlers(): void {
 
   ipcMain.handle(
     "ide:pty:write",
-    async (_e: IpcMainInvokeEvent, id: string, data: string): Promise<{ success: boolean; error?: string }> => {
+    async (event: IpcMainInvokeEvent, id: string, data: string): Promise<{ success: boolean; error?: string }> => {
+      if (!isTrustedRenderer(event)) {
+        return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+      }
       const proc = terminals.get(id);
       if (!proc) return { success: false, error: "Terminal not found" };
       proc.write(data);
@@ -76,7 +95,10 @@ export function registerTerminalHandlers(): void {
 
   ipcMain.handle(
     "ide:pty:resize",
-    async (_e: IpcMainInvokeEvent, id: string, cols: number, rows: number): Promise<{ success: boolean; error?: string }> => {
+    async (event: IpcMainInvokeEvent, id: string, cols: number, rows: number): Promise<{ success: boolean; error?: string }> => {
+      if (!isTrustedRenderer(event)) {
+        return { success: false, error: "FORBIDDEN: Untrusted renderer" };
+      }
       const proc = terminals.get(id);
       if (!proc) return { success: false, error: "Terminal not found" };
       try {
@@ -90,7 +112,10 @@ export function registerTerminalHandlers(): void {
 
   ipcMain.handle(
     "ide:pty:destroy",
-    async (_e: IpcMainInvokeEvent, id: string): Promise<{ success: boolean }> => {
+    async (event: IpcMainInvokeEvent, id: string): Promise<{ success: boolean }> => {
+      if (!isTrustedRenderer(event)) {
+        return { success: false };
+      }
       const proc = terminals.get(id);
       if (proc) {
         proc.kill();

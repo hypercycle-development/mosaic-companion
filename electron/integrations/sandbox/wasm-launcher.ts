@@ -34,6 +34,13 @@ const DEFAULT_MEMORY_MB = 64;
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 /**
+ * Sentinel returned by callWithDeadline() when the host-side deadline fires.
+ * A distinct symbol — not null — because a plugin call can legitimately
+ * complete with no output.
+ */
+const TIMED_OUT = Symbol("mosaic:call-timeout");
+
+/**
  * No-op host functions used during manifest extraction.
  * The WASM module declares imports for all host functions at load time —
  * the runtime refuses to instantiate the module if any import is missing,
@@ -105,7 +112,13 @@ export class WasmLauncher implements ToolLauncher {
     // is unresolved, even when we only intend to call mosaic_manifest().
     const plugin = await createPlugin(
       { wasm: [{ data: wasmData }] },
-      { useWasi: true, runInWorker: true, functions: STUB_HOST_FUNCTIONS },
+      {
+        useWasi: true,
+        runInWorker: true,
+        functions: STUB_HOST_FUNCTIONS,
+        // Hard cap: manifest extraction should take < 1s.
+        timeoutMs: 5_000,
+      },
     );
     try {
       const result = await plugin.call("mosaic_manifest");
@@ -177,7 +190,20 @@ export class WasmLauncher implements ToolLauncher {
 
     const plugin = await createPlugin(
       { wasm: [{ data: wasmData }] },
-      { useWasi: true, runInWorker: true, functions: extismFunctions, allowedHosts, config },
+      {
+        useWasi: true,
+        runInWorker: true,
+        functions: extismFunctions,
+        allowedHosts,
+        config,
+        // NOTE: We deliberately do NOT pass timeoutMs here. Extism rc13's
+        // #handleTimeout can leave the BackgroundPlugin's #request slot
+        // permanently locked, making the plugin unusable after a timeout.
+        // Instead, Mosaic enforces the manifest timeout host-side:
+        // callFunction() races the call against loaded.timeoutMs and
+        // quarantines the plugin on deadline (never reused).
+        memory: { maxPages: this.parseMemoryPages(manifest.resources.memory) },
+      },
     );
 
     const runningTool: RunningTool = {
@@ -215,9 +241,23 @@ export class WasmLauncher implements ToolLauncher {
     }
 
     try {
-      // Call the WASM function with JSON input
+      // Call the WASM function with JSON input, racing against the manifest
+      // timeout. Extism rc13's built-in timeout handling can permanently lock
+      // the BackgroundPlugin's #request slot (see launch()), so the deadline
+      // is enforced host-side here instead.
       const input = JSON.stringify(args);
-      const output = await loaded.plugin.call(functionName, input);
+      const output = await this.callWithDeadline(loaded, functionName, input);
+
+      if (output === TIMED_OUT) {
+        // Deadline fired: the guest may still be running inside its worker.
+        // Quarantine the plugin so it is never reused; the caller recovers
+        // by relaunching the tool.
+        await this.quarantine(loaded);
+        return {
+          success: false,
+          error: `Tool function "${functionName}" timed out after ${loaded.timeoutMs}ms — plugin quarantined, relaunch the tool to retry`,
+        };
+      }
 
       if (!output) {
         return { success: true, data: null };
@@ -227,6 +267,21 @@ export class WasmLauncher implements ToolLauncher {
       const resultText = output.text();
       try {
         const parsed = JSON.parse(resultText);
+
+        // Structured error envelope from the guest (SDK err() helper):
+        // propagate as a failed call instead of wrapping it as data.
+        if (parsed && typeof parsed === "object" && parsed.success === false) {
+          return {
+            success: false,
+            error:
+              typeof parsed.error === "string" && parsed.error.length > 0
+                ? parsed.error
+                : "Tool reported an error without a message",
+            ui: parsed.ui,
+            displayHint: parsed.displayHint,
+          };
+        }
+
         return {
           success: true,
           data: parsed.data ?? parsed,
@@ -291,6 +346,62 @@ export class WasmLauncher implements ToolLauncher {
   // ---------------------------------------------------------------------------
 
   /**
+   * Race a plugin call against the tool's manifest timeout.
+   *
+   * Returns the call result, or the TIMED_OUT sentinel if the deadline fired
+   * first. The losing plugin.call() promise cannot be cancelled — the guest
+   * keeps running inside its worker — which is exactly why the caller must
+   * quarantine the plugin on TIMED_OUT instead of reusing it.
+   */
+  private async callWithDeadline(
+    loaded: LoadedWasmTool,
+    functionName: string,
+    input: string,
+  ) {
+    const callPromise = loaded.plugin.call(functionName, input);
+
+    // If the call rejects after the deadline has already fired (guest traps
+    // late), swallow it — the plugin is quarantined either way, and an
+    // unhandled rejection would take down the main process.
+    callPromise.catch(() => {});
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
+      timer = setTimeout(() => resolve(TIMED_OUT), loaded.timeoutMs);
+    });
+
+    try {
+      return await Promise.race([callPromise, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Quarantine a tool after a deadline breach: mark it "error", drop it from
+   * the loaded map so it is never reused, then close and unregister it.
+   * close() may itself hang if the worker is wedged, so cleanup is
+   * best-effort and must not block the caller's recovery path.
+   */
+  private async quarantine(loaded: LoadedWasmTool): Promise<void> {
+    const toolId = loaded.runningTool.toolId;
+    loaded.runningTool.status = "error";
+    this.loaded.delete(toolId);
+    console.warn(
+      `[WasmLauncher] Tool "${toolId}" quarantined after deadline breach`,
+    );
+    try {
+      await loaded.plugin.close();
+      gatekeeperPolicy.unregisterTool(toolId);
+    } catch (err) {
+      console.warn(
+        `[WasmLauncher] Cleanup of quarantined tool "${toolId}" failed:`,
+        err,
+      );
+    }
+  }
+
+  /**
    * Resolve the WASM source from a file path.
    * Returns the Uint8Array of the WASM binary.
    */
@@ -351,11 +462,11 @@ export class WasmLauncher implements ToolLauncher {
           return cp.store(result);
         },
 
-        // Write input data (persist to encrypted store)
-        mosaic_write_input(cp: CallContext, keyOffs: bigint, valOffs: bigint) {
+        // Write input data (persist to encrypted store); returns the ack
+        mosaic_write_input(cp: CallContext, keyOffs: bigint, valOffs: bigint): bigint {
           const key = cp.read(keyOffs)?.text() ?? "";
           const value = cp.read(valOffs)?.text() ?? "";
-          hostFns.write_input(ctx, key, value);
+          return cp.store(hostFns.write_input(ctx, key, value));
         },
 
         // Log message
@@ -371,6 +482,20 @@ export class WasmLauncher implements ToolLauncher {
         },
       },
     };
+  }
+
+  /**
+   * Parse a memory string like "64m" or "512m" into WASM pages (64KB each).
+   * Falls back to DEFAULT_MEMORY_MB if absent or malformed.
+   */
+  private parseMemoryPages(memory: string): number {
+    const match = memory?.match(/^(\d+)\s*(m|mb|g|gb)?$/i);
+    if (!match) return (DEFAULT_MEMORY_MB * 1024 * 1024) / 65_536;
+
+    const value = parseInt(match[1], 10);
+    const unit = (match[2] || "m").toLowerCase();
+    const bytes = unit.startsWith("g") ? value * 1024 * 1024 * 1024 : value * 1024 * 1024;
+    return Math.ceil(bytes / 65_536);
   }
 
   /**

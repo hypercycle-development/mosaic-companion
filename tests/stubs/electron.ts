@@ -28,6 +28,10 @@ export interface AppStub {
   getPath(name: string): string;
   getName(): string;
   isReady(): boolean;
+  /** Loader tests: manifest `minAppVersion` compares against this. */
+  getVersion(): string;
+  /** Loader tests: dev-install gate (`!app.isPackaged`). */
+  isPackaged: boolean;
 }
 
 function defaultApp(): AppStub {
@@ -40,6 +44,8 @@ function defaultApp(): AppStub {
     },
     getName: () => "mosaic-companion",
     isReady: () => true,
+    getVersion: () => "0.1.13",
+    isPackaged: false,
   };
 }
 
@@ -60,6 +66,79 @@ export function resetUserData(): void {
     fs.rmSync(path.join(userDataDir, entry), { recursive: true, force: true });
   }
 }
+
+// =============================================================================
+// ipcMain
+// =============================================================================
+
+/**
+ * Records registrations so tests can assert both sides of the lifecycle:
+ * that `ctx.ipc.handle` really put a handler on the channel, and that
+ * deactivate/crash teardown removed it. Same hostile-default philosophy as
+ * `safeStorage` above — nothing here is functional beyond bookkeeping, so a
+ * test that wants to *invoke* a handler pulls it out of `ipcHandlers` and
+ * calls it directly.
+ */
+export interface IpcMainStub {
+  handle(channel: string, fn: (...args: unknown[]) => unknown): void;
+  removeHandler(channel: string): void;
+}
+
+/** channel -> handler, exactly what a real ipcMain would dispatch on. */
+export const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
+
+/** Channels passed to removeHandler, in order — teardown assertions read this. */
+export const removedChannels: string[] = [];
+
+export const ipcMain: IpcMainStub = {
+  handle(channel, fn) {
+    ipcHandlers.set(channel, fn);
+  },
+  removeHandler(channel) {
+    ipcHandlers.delete(channel);
+    removedChannels.push(channel);
+  },
+};
+
+/** Clear ipcMain bookkeeping. Call between tests, alongside `resetUserData`. */
+export function resetIpcMain(): void {
+  ipcHandlers.clear();
+  removedChannels.length = 0;
+}
+
+// =============================================================================
+// protocol / session / net
+// =============================================================================
+
+/**
+ * Minimum surface for `addons/protocol.ts`, which registers the
+ * `mosaic-addon://` handler per session. The webviews test drives
+ * `registerAddonProtocolForSession` against its own fake session, so these
+ * objects only satisfy the imports; `session.defaultSession` mirrors the real
+ * shape (`{ protocol }`) in case a code path touches it.
+ */
+export const protocol = {
+  handle(
+    _scheme: string,
+    _fn: (request: Request) => Response | Promise<Response>,
+  ): void {},
+  isProtocolHandled(_scheme: string): boolean {
+    return false;
+  },
+};
+
+export const session = {
+  defaultSession: { protocol },
+};
+
+/** Only referenced inside the protocol handler body, which no unit test invokes. */
+export const net = {
+  fetch(_url: string): Promise<Response> {
+    return Promise.reject(
+      new Error("net.fetch stub: not available in unit tests"),
+    );
+  },
+};
 
 // =============================================================================
 // safeStorage

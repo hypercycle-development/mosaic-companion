@@ -10,6 +10,7 @@
  */
 
 import { ipcMain } from "electron";
+import type { IpcMainInvokeEvent } from "electron";
 import type {
   ToolModule,
   ToolResult,
@@ -21,6 +22,26 @@ import type {
 
 export class ToolRegistry {
   private modules: Map<string, ToolModule> = new Map();
+  private trustedRendererId: number | null = null;
+  private isAgentAllowed: ((agentId: string, moduleName: string) => boolean) | null = null;
+
+  /** Configure the renderer and agent authorization policy from the main process. */
+  setAuthorizationPolicy(
+    trustedRendererId: number,
+    isAgentAllowed: (agentId: string, moduleName: string) => boolean,
+  ): void {
+    this.trustedRendererId = trustedRendererId;
+    this.isAgentAllowed = isAgentAllowed;
+  }
+
+  private isTrustedRenderer(event: IpcMainInvokeEvent): boolean {
+    return (
+      this.trustedRendererId !== null &&
+      event.sender.id === this.trustedRendererId &&
+      event.senderFrame !== null &&
+      event.senderFrame === event.sender.mainFrame
+    );
+  }
 
   // ===========================================================================
   // Module Registration
@@ -99,22 +120,64 @@ export class ToolRegistry {
     // → moduleName = "ext:hello-world", toolName = "greet"
     const colonIdx = fullName.lastIndexOf(":");
     if (colonIdx === -1) {
-      return { success: false, error: `Invalid tool name "${fullName}". Expected "module:tool" format.` };
+      return { success: false, code: "INVALID_REQUEST", error: `Invalid tool name "${fullName}". Expected "module:tool" format.` };
     }
 
     const moduleName = fullName.substring(0, colonIdx);
     const toolName = fullName.substring(colonIdx + 1);
+    // MosaicTerminal is agent-only: reject user-initiated calls without an agent ID.
+    if (moduleName === "MosaicTerminal" && context?.agentId === undefined) {
+      return {
+        success: false,
+        code: "FORBIDDEN",
+        error: "MosaicTerminal requires an authorized agent",
+      };
+    }
+
+    // Re-check agent authorization here so internal executeTool callers
+    // cannot bypass the IPC authorization layer.
+    if (context?.agentId !== undefined) {
+      const agentId: unknown = context.agentId;
+
+      if (
+        typeof agentId !== "string" ||
+        !agentId.trim() ||
+        !this.isAgentAllowed
+      ) {
+        return {
+          success: false,
+          code: "FORBIDDEN",
+          error: "Agent is not authorized for this tool module",
+        };
+      }
+
+      let authorized = false;
+      try {
+        authorized = this.isAgentAllowed(agentId, moduleName);
+      } catch (error) {
+        console.error("[ToolRegistry] Agent authorization check failed:", error);
+      }
+
+      if (!authorized) {
+        return {
+          success: false,
+          code: "FORBIDDEN",
+          error: "Agent is not authorized for this tool module",
+        };
+      }
+    }
 
     const mod = this.modules.get(moduleName);
     if (!mod) {
       console.log(`[ToolRegistry] Module "${moduleName}" not found. Available: [${Array.from(this.modules.keys()).join(", ")}]`);
-      return { success: false, error: `Module "${moduleName}" not found` };
+      return { success: false, code: "MODULE_NOT_FOUND", error: `Module "${moduleName}" not found` };
     }
 
     const tool = mod.tools.find((t) => t.name === toolName);
     if (!tool) {
       return {
         success: false,
+        code: "TOOL_NOT_FOUND",
         error: `Tool "${toolName}" not found in module "${moduleName}"`,
       };
     }
@@ -124,6 +187,7 @@ export class ToolRegistry {
     } catch (err) {
       return {
         success: false,
+        code: "EXECUTION_ERROR",
         error: `Tool execution error: ${(err as Error).message}`,
       };
     }
@@ -227,8 +291,47 @@ export class ToolRegistry {
   private registerIPCHandlers(): void {
     ipcMain.handle(
       "tools:execute",
-      async (_e, fullName: string, args: Record<string, unknown>, context?: ExecutionContext) => {
-        return this.executeTool(fullName, args, context);
+      async (event, fullName: string, args: Record<string, unknown>, context?: ExecutionContext) => {
+        if (!this.isTrustedRenderer(event)) {
+          return { success: false, code: "FORBIDDEN", error: "Untrusted IPC sender" };
+        }
+
+        if (
+          typeof fullName !== "string" ||
+          !fullName.includes(":") ||
+          !args ||
+          typeof args !== "object" ||
+          Array.isArray(args)
+        ) {
+          return { success: false, code: "INVALID_REQUEST", error: "Invalid tool request" };
+        }
+
+        if (context !== undefined && (
+          context === null ||
+          typeof context !== "object" ||
+          Array.isArray(context)
+        )) {
+          return { success: false, code: "INVALID_REQUEST", error: "Invalid execution context" };
+        }
+
+        const agentId = context?.agentId;
+        if (agentId !== undefined) {
+          const moduleName = fullName.substring(0, fullName.lastIndexOf(":"));
+          if (
+            typeof agentId !== "string" ||
+            !agentId.trim() ||
+            !this.isAgentAllowed ||
+            !this.isAgentAllowed(agentId, moduleName)
+          ) {
+            return { success: false, code: "FORBIDDEN", error: "Agent is not authorized for this tool module" };
+          }
+        }
+
+        return this.executeTool(
+          fullName,
+          args,
+          typeof agentId === "string" ? { agentId } : undefined,
+        );
       },
     );
 

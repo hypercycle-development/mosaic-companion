@@ -34,6 +34,7 @@ export interface ToolDefinition {
 /** Result returned by any tool handler */
 export interface ToolResult {
   success: boolean;
+  code?: "INVALID_REQUEST" | "MODULE_NOT_FOUND" | "TOOL_NOT_FOUND" | "FORBIDDEN" | "EXECUTION_ERROR";
   data?: unknown;
   error?: string;
   /** Optional UI blocks for visual rendering (WASM tools) */

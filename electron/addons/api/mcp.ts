@@ -12,7 +12,7 @@
 import { mcpClient } from "../../integrations/mcp/index";
 import type { MCPToolResult } from "../../integrations/mcp/MCPClient";
 import { handlePaymentRequired } from "../../../plugins/aim-nodes/main/index.js";
-import { assertString, type ApiNamespace } from "./types";
+import { ApiPermissionError, assertString, type ApiNamespace } from "./types";
 
 /** Same detection ActionParser.ts uses for core chat tool calls. */
 function extractPaymentRequired(result: MCPToolResult | undefined): Record<string, unknown> | null {
@@ -47,6 +47,9 @@ export const methods: ApiNamespace = {
     permission: "mcp:call",
     handler: async (ctx, serverId, toolName, args) => {
       const sId = assertString(serverId, "serverId");
+      if (sId === "MosaicTerminal") {
+        throw new ApiPermissionError("MosaicTerminal access");
+      }
       const tName = assertString(toolName, "toolName");
       const callArgs = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
 
