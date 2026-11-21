@@ -34,9 +34,9 @@ function startMockServer(): Promise<number> {
           const parsed = JSON.parse(body || "{}");
           recordedRequests.push(parsed);
           const messages = parsed.messages || [];
-          const hasToolResult = messages.some((m: any) => m.role === "tool");
+          const toolRound = recordedRequests.length;
 
-          if (!hasToolResult) {
+          if (toolRound <= 9) {
             const priceTool = (parsed.tools || []).find((t: any) =>
               t.function?.name?.includes("get_crypto_price"),
             );
@@ -53,7 +53,7 @@ function startMockServer(): Promise<number> {
             // SSE stream: tool_calls split across chunks to exercise accumulation
             res.writeHead(200, { "Content-Type": "text/event-stream" });
             res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: null } }] })}\n\n`);
-            res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_mock_1", type: "function", function: { name: safeName, arguments: "" } }] } }] })}\n\n`);
+            res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_mock_" + toolRound, type: "function", function: { name: safeName, arguments: "" } }] } }] })}\n\n`);
             res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"symbol":' } }] } }] })}\n\n`);
             res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '"bitcoin"}' } }] } }] })}\n\n`);
             res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
@@ -62,8 +62,8 @@ function startMockServer(): Promise<number> {
             return;
           }
 
-          // Round 2: tool result present → final answer (SSE)
-          const toolMsg = messages.find((m: any) => m.role === "tool");
+          // After nine tool rounds, return the final answer (SSE)
+          const toolMsg = [...messages].reverse().find((m: any) => m.role === "tool");
           const answer = `Bitcoin price from tool: ${toolMsg?.content ?? "(no data)"}`;
           res.writeHead(200, { "Content-Type": "text/event-stream" });
           res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: answer } }] })}\n\n`);
@@ -181,7 +181,7 @@ test("native tool calling end-to-end via mock OpenAI server", async () => {
   // ── Wait for the mock server to see both rounds ──
   try {
     await waitFor(
-      () => recordedRequests.some((r) => (r.messages || []).some((m: any) => m.role === "tool")),
+      () => recordedRequests.length >= 10,
       45_000,
       "tool result round-trip (request → tool_calls → role:tool message)",
     );
@@ -215,6 +215,14 @@ test("native tool calling end-to-end via mock OpenAI server", async () => {
   const toolMsg = req2.messages.find((m: any) => m.role === "tool");
   expect(toolMsg.tool_call_id).toBe("call_mock_1");
   expect(String(toolMsg.content).toLowerCase()).toContain("bitcoin");
+
+  // Compaction boundary: verify the latest tool-call/result pair survives request 10.
+  expect(recordedRequests.length).toBeGreaterThanOrEqual(10);
+  const finalRequest = recordedRequests[9];
+  const latestToolResult = [...(finalRequest.messages || [])].reverse().find((m: any) => m.role === "tool");
+  expect(latestToolResult?.tool_call_id).toBe("call_mock_9");
+  const matchingAssistantCall = (finalRequest.messages || []).some((m: any) => m.role === "assistant" && (m.tool_calls || []).some((tc: any) => tc.id === "call_mock_9"));
+  expect(matchingAssistantCall, "latest tool result must match an assistant tool_call").toBeTruthy();
 
   // 3. Final answer rendered in the UI
   await expect(

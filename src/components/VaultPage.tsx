@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useMemo } from "react";
 import {
   Plus,
   Trash2,
@@ -15,6 +15,8 @@ import {
   FileText,
   AlignLeft,
   AlertTriangle,
+  Download,
+  Inbox,
 } from "lucide-react";
 import { AIAgentConfig, PROVIDER_INFO } from "../types/ai";
 
@@ -39,6 +41,26 @@ interface VaultEntry {
   content: string;
   createdAt: number;
   updatedAt: number;
+}
+
+// ── Bucket Bridge shapes (mirrors electron/integrations/vault/bucket-bridge.ts) ──
+interface ImportableBucket {
+  owner: string;
+  ownerName: string;
+  bucket: string;
+  kind: string;
+  label: string;
+  itemCount: number;
+  bytes: number;
+  updatedAt: string;
+}
+
+interface ImportResult {
+  success: boolean;
+  boxId?: string;
+  added?: number;
+  skipped?: number;
+  error?: string;
 }
 
 const SOURCE_LABELS: Record<BoxSourceType, { label: string; color: string }> = {
@@ -580,6 +602,452 @@ const BoxCard: React.FC<{
 };
 
 // =============================================================================
+// Bucket Bridge Panel (WP3) — addon bucket → Vault import, user-initiated
+// =============================================================================
+
+const formatBytes = (n: number): string => {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+};
+
+const BucketBridgePanel: React.FC<{
+  boxes: VaultBox[];
+  onImported: () => void;
+}> = ({ boxes, onImported }) => {
+  const [buckets, setBuckets] = useState<ImportableBucket[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
+
+  // Selection state: which bucket, and which destination.
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [destMode, setDestMode] = useState<"new" | "existing">("new");
+  const [newBoxName, setNewBoxName] = useState("");
+  const [existingBoxId, setExistingBoxId] = useState<string>("");
+
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [result, setResult] = useState<ImportResult | null>(null);
+
+  const loadBuckets = useCallback(async () => {
+    setLoading(true);
+    setListError(null);
+    try {
+      const list = await window.electronAPI?.vault?.listImportableBuckets();
+      setBuckets(list ?? []);
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadBuckets();
+  }, [loadBuckets]);
+
+  const selected = buckets.find(
+    (b) => `${b.owner}|${b.bucket}|${b.kind}` === selectedKey,
+  );
+
+  const canImport =
+    !!selected &&
+    !importing &&
+    (destMode === "new"
+      ? newBoxName.trim().length > 0
+      : existingBoxId.length > 0);
+
+  const handleImport = async () => {
+    if (!selected || !canImport) return;
+    setImporting(true);
+    setImportError(null);
+    setResult(null);
+    try {
+      const res = await window.electronAPI?.vault?.importBucket({
+        owner: selected.owner,
+        bucket: selected.bucket,
+        kind: selected.kind,
+        target:
+          destMode === "new"
+            ? { newBoxName: newBoxName.trim() }
+            : { boxId: existingBoxId },
+      });
+      if (res?.success) {
+        setResult(res);
+        setNewBoxName("");
+        setExistingBoxId("");
+        setSelectedKey(null);
+        onImported();
+      } else {
+        setImportError(res?.error ?? "Import failed");
+      }
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  // ── Loading ──
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center gap-2 p-6 text-gray-500 text-sm">
+        <Loader2 size={16} className="animate-spin" />
+        Scanning addon buckets…
+      </div>
+    );
+  }
+
+  // ── Error ──
+  if (listError) {
+    return (
+      <div className="p-4 bg-red-900/20 border border-red-900/40 rounded-lg space-y-2">
+        <p className="text-sm text-red-300 font-medium flex items-center gap-2">
+          <AlertTriangle size={14} />
+          Could not scan addon buckets
+        </p>
+        <p className="text-xs text-red-200/70 font-mono break-all">{listError}</p>
+        <button
+          onClick={loadBuckets}
+          className="text-xs text-red-300 hover:text-red-200 underline"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  // ── Empty ──
+  if (buckets.length === 0) {
+    return (
+      <div className="p-4 bg-gray-900/50 border border-gray-700 rounded-lg text-sm text-gray-500">
+        No addon buckets are available to import. Buckets appear here when an
+        installed addon writes data to its own bucket.
+      </div>
+    );
+  }
+
+  return (
+    <div className="p-4 bg-gray-900/50 border border-gray-700 rounded-xl space-y-4">
+      {/* Bucket picker */}
+      <div>
+        <label className="block text-sm text-gray-400 mb-2">
+          Choose a bucket to import
+        </label>
+        <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+          {buckets.map((b) => {
+            const key = `${b.owner}|${b.bucket}|${b.kind}`;
+            const isSel = key === selectedKey;
+            return (
+              <button
+                key={key}
+                onClick={() => {
+                  setSelectedKey(key);
+                  setResult(null);
+                  setImportError(null);
+                }}
+                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left transition-all ${
+                  isSel
+                    ? "bg-indigo-900/20 border border-indigo-500/30"
+                    : "bg-gray-950/50 border border-gray-800 hover:border-gray-600"
+                }`}
+              >
+                <Package
+                  size={14}
+                  className={isSel ? "text-indigo-400" : "text-gray-600"}
+                />
+                <div className="flex-1 min-w-0">
+                  <div className="text-sm text-gray-200 truncate">
+                    {b.label || b.bucket}
+                  </div>
+                  <div className="text-[10px] text-gray-500 truncate">
+                    {b.ownerName} · {b.itemCount} items · {formatBytes(b.bytes)}
+                  </div>
+                </div>
+                {isSel && <Check size={14} className="text-indigo-400" />}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Destination selection */}
+      {selected && (
+        <div className="space-y-2">
+          <label className="block text-sm text-gray-400">
+            Import into
+          </label>
+          <div className="flex gap-2">
+            <button
+              onClick={() => setDestMode("new")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                destMode === "new"
+                  ? "bg-indigo-600 text-white"
+                  : "bg-gray-800 text-gray-400 hover:text-gray-200"
+              }`}
+            >
+              New box
+            </button>
+            <button
+              onClick={() => setDestMode("existing")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                destMode === "existing"
+                  ? "bg-indigo-600 text-white"
+                  : "bg-gray-800 text-gray-400 hover:text-gray-200"
+              }`}
+            >
+              Existing box
+            </button>
+          </div>
+
+          {destMode === "new" ? (
+            <input
+              type="text"
+              value={newBoxName}
+              onChange={(e) => setNewBoxName(e.target.value)}
+              className="w-full px-3 py-2 bg-gray-950 border border-gray-700 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none transition-all text-gray-100 text-sm"
+              placeholder="New box name, e.g. Gmail Export"
+            />
+          ) : (
+            <select
+              value={existingBoxId}
+              onChange={(e) => setExistingBoxId(e.target.value)}
+              className="w-full px-3 py-2 bg-gray-950 border border-gray-700 rounded-lg text-gray-100 text-sm outline-none focus:ring-2 focus:ring-indigo-500"
+            >
+              <option value="">Select a box…</option>
+              {boxes.map((box) => (
+                <option key={box.id} value={box.id}>
+                  {box.name}
+                </option>
+              ))}
+            </select>
+          )}
+          <p className="text-[11px] text-gray-500">
+            Import is additive: existing entries are never modified or
+            duplicated.
+          </p>
+        </div>
+      )}
+
+      {/* Import action */}
+      {selected && (
+        <button
+          onClick={handleImport}
+          disabled={!canImport}
+          className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:bg-gray-700 disabled:cursor-not-allowed text-white rounded-lg font-medium transition-colors text-sm"
+        >
+          {importing ? (
+            <Loader2 size={14} className="animate-spin" />
+          ) : (
+            <Download size={14} />
+          )}
+          {importing ? "Importing…" : "Import"}
+        </button>
+      )}
+
+      {/* Error */}
+      {importError && (
+        <div className="p-3 bg-red-900/20 border border-red-900/40 rounded-lg">
+          <p className="text-sm text-red-300">{importError}</p>
+        </div>
+      )}
+
+      {/* Result — the real counts the bridge reports */}
+      {result?.success && (
+        <div className="p-3 bg-emerald-900/20 border border-emerald-900/40 rounded-lg">
+          <p className="text-sm text-emerald-300 font-medium">
+            Import complete: {result.added ?? 0} added
+            {(result.skipped ?? 0) > 0 && `, ${result.skipped} skipped (already imported)`}
+          </p>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// =============================================================================
+// Agent proposals (WP2) — the user side of the proposal flow
+// =============================================================================
+
+/** Mirrors `VaultProposal` in electron/integrations/vault/proposals.ts. Only the
+ *  fields this panel renders; the IPC layer returns the full record. */
+interface PendingProposal {
+  id: string;
+  agentId: string;
+  agentName?: string;
+  boxId: string;
+  label?: string;
+  content: string;
+  rationale?: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+type ProposalDecision = "approve" | "reject";
+
+/** Long proposals are read in two steps: an agent can legally propose 256 KB,
+ *  which is far more than a review card can show at once. */
+const PROPOSAL_PREVIEW_CHARS = 320;
+
+const formatWhen = (iso: string): string => {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "unknown time";
+  return d.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+};
+
+const daysUntil = (iso: string): number | null => {
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return null;
+  return Math.ceil((t - Date.now()) / 86_400_000);
+};
+
+/**
+ * Fetch the pending queue. Called from loadData, but must never be the reason
+ * the page fails to load: a broken proposal file degrades to "no proposals",
+ * which is a missing statement, not a false one — the boxes below still show.
+ */
+const loadPendingProposals = async (): Promise<PendingProposal[]> => {
+  const api = window.electronAPI?.vault;
+  if (!api?.listProposals) return [];
+  try {
+    const list = await api.listProposals("pending");
+    return (list ?? []) as PendingProposal[];
+  } catch (err) {
+    console.error("[VaultPage] Failed to load proposals:", err);
+    return [];
+  }
+};
+
+const ProposalCard: React.FC<{
+  proposal: PendingProposal;
+  boxName: string | null;
+  isDeciding: boolean;
+  onDecide: (decision: ProposalDecision) => void;
+}> = ({ proposal, boxName, isDeciding, onDecide }) => {
+  const [expanded, setExpanded] = useState(false);
+  const isLong = proposal.content.length > PROPOSAL_PREVIEW_CHARS;
+  const shown =
+    expanded || !isLong
+      ? proposal.content
+      : `${proposal.content.slice(0, PROPOSAL_PREVIEW_CHARS).trimEnd()}…`;
+  const expiresIn = daysUntil(proposal.expiresAt);
+
+  return (
+    <div className="p-4 bg-gray-900/60 border border-gray-800 rounded-lg space-y-3">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-sm text-gray-200 font-medium truncate">
+            {proposal.label?.trim() || "Untitled note"}
+          </p>
+          <p className="text-xs text-gray-500 mt-0.5">
+            from {proposal.agentName?.trim() || "an agent that no longer exists"}
+            {" · for "}
+            {boxName ? `\u201c${boxName}\u201d` : "a box that no longer exists"}
+            {" · "}
+            {formatWhen(proposal.createdAt)}
+          </p>
+        </div>
+        {expiresIn !== null && (
+          <span className="shrink-0 text-[11px] text-gray-500">
+            {expiresIn <= 0
+              ? "expires today"
+              : `${expiresIn} day${expiresIn === 1 ? "" : "s"} left`}
+          </span>
+        )}
+      </div>
+
+      <pre className="text-xs text-gray-300 whitespace-pre-wrap break-words font-sans bg-gray-950/60 border border-gray-800 rounded p-3">
+        {shown}
+      </pre>
+
+      {isLong && (
+        <button
+          onClick={() => setExpanded((v) => !v)}
+          className="text-[11px] text-indigo-400 hover:text-indigo-300"
+        >
+          {expanded ? "Show less" : `Show all ${proposal.content.length.toLocaleString()} characters`}
+        </button>
+      )}
+
+      {proposal.rationale?.trim() && (
+        <p className="text-xs text-gray-400 italic">
+          &ldquo;{proposal.rationale.trim()}&rdquo;
+        </p>
+      )}
+
+      <div className="flex items-center gap-2">
+        <button
+          disabled={isDeciding || !boxName}
+          onClick={() => onDecide("approve")}
+          title={
+            boxName
+              ? "Save this note into the box"
+              : "The box this was written for no longer exists, so there is nowhere to save it"
+          }
+          className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-indigo-600 text-white rounded-lg text-xs font-medium transition-colors"
+        >
+          {isDeciding ? (
+            <Loader2 size={13} className="animate-spin" />
+          ) : (
+            <Check size={13} />
+          )}
+          Approve &amp; save
+        </button>
+        <button
+          disabled={isDeciding}
+          onClick={() => onDecide("reject")}
+          className="flex items-center gap-1.5 px-3 py-1.5 bg-gray-800 hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed text-gray-300 rounded-lg text-xs font-medium transition-colors"
+        >
+          <X size={13} />
+          Reject
+        </button>
+      </div>
+    </div>
+  );
+};
+
+const ProposalsPanel: React.FC<{
+  proposals: PendingProposal[];
+  boxNames: Map<string, string>;
+  decidingId: string | null;
+  onDecide: (proposalId: string, decision: ProposalDecision) => void;
+}> = ({ proposals, boxNames, decidingId, onDecide }) => {
+  if (proposals.length === 0) return null;
+
+  return (
+    <div className="p-4 bg-gray-900/40 border border-indigo-500/20 rounded-xl space-y-3">
+      <div className="flex items-center gap-2">
+        <Inbox size={16} className="text-indigo-400" />
+        <h2 className="text-sm font-semibold text-gray-200">
+          {proposals.length} note{proposals.length === 1 ? "" : "s"} waiting for your review
+        </h2>
+      </div>
+      <p className="text-xs text-gray-500">
+        Agents can suggest a written note for a box, but they cannot put one there
+        themselves. Nothing below is in your vault yet: it is saved only if you
+        approve it, and rejecting discards it.
+      </p>
+      <div className="space-y-3">
+        {proposals.map((p) => (
+          <ProposalCard
+            key={p.id}
+            proposal={p}
+            boxName={boxNames.get(p.boxId) ?? null}
+            isDeciding={decidingId === p.id}
+            onDecide={(decision) => onDecide(p.id, decision)}
+          />
+        ))}
+      </div>
+    </div>
+  );
+};
+
+// =============================================================================
 // Vault Page
 // =============================================================================
 
@@ -588,23 +1056,33 @@ export const VaultPage: React.FC = () => {
   const [agents, setAgents] = useState<AIAgentConfig[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [showAddForm, setShowAddForm] = useState(false);
+  const [showBridge, setShowBridge] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** Set when vault.json itself is unreadable. Every box read degrades to an
    * empty list in that state, so without this the page would say "no boxes"
    * about a vault that may be full — a false statement, not just a missing one. */
   const [configError, setConfigError] = useState<string | null>(null);
+  /** Agent-authored notes awaiting a decision. Nothing in this list is in the
+   * vault: it is a queue of suggestions, and only an approve writes. */
+  const [proposals, setProposals] = useState<PendingProposal[]>([]);
+  /** The proposal currently being decided — bounds the buttons and shows the
+   * spinner, so a double click cannot send two decisions. */
+  const [decidingId, setDecidingId] = useState<string | null>(null);
 
   // ── Load data ──────────────────────────────────────────────────────────────
   const loadData = useCallback(async () => {
     try {
-      const [loadedBoxes, loadedAgents, cfgError] = await Promise.all([
-        window.electronAPI?.vault?.getBoxes() ?? [],
-        window.electronAPI?.aiAgents?.get() ?? [],
-        window.electronAPI?.vault?.configError() ?? null,
-      ]);
+      const [loadedBoxes, loadedAgents, cfgError, loadedProposals] =
+        await Promise.all([
+          window.electronAPI?.vault?.getBoxes() ?? [],
+          window.electronAPI?.aiAgents?.get() ?? [],
+          window.electronAPI?.vault?.configError() ?? null,
+          loadPendingProposals(),
+        ]);
       setBoxes(loadedBoxes);
       setAgents(loadedAgents);
       setConfigError(cfgError);
+      setProposals(loadedProposals);
     } catch (err) {
       console.error("[VaultPage] Failed to load:", err);
     }
@@ -614,6 +1092,13 @@ export const VaultPage: React.FC = () => {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  /** Proposal → box name. A proposal's boxId may point at a box that has since
+   * been deleted; the map lookup returning nothing is how the card learns that. */
+  const boxNames = useMemo(
+    () => new Map(boxes.map((b) => [b.id, b.name])),
+    [boxes],
+  );
 
   // ── CRUD handlers ──────────────────────────────────────────────────────────
   const handleAddBox = async (data: {
@@ -692,6 +1177,41 @@ export const VaultPage: React.FC = () => {
     }
   };
 
+  /**
+   * Record the user's decision. The write itself happens in the main process
+   * (proposals.ts → addEntry), so this only reports what came back: an error
+   * here means nothing was written, and the proposal stays in the queue.
+   */
+  const handleDecideProposal = async (
+    proposalId: string,
+    decision: ProposalDecision,
+  ) => {
+    setError(null);
+    setDecidingId(proposalId);
+    try {
+      const result = await window.electronAPI?.vault?.decideProposal(
+        proposalId,
+        decision,
+      );
+      if (!result) {
+        setError(
+          "Your decision did not reach MosAIc. The note is still waiting — please try again.",
+        );
+        return;
+      }
+      if (result.success === false) {
+        setError(result.error || "MosAIc could not record your decision");
+        return;
+      }
+      await loadData();
+    } catch (err) {
+      console.error("[VaultPage] Failed to decide proposal:", err);
+      setError("MosAIc could not record your decision");
+    } finally {
+      setDecidingId(null);
+    }
+  };
+
   // ── Render ────────────────────────────────────────────────────────────────
   if (isLoading) {
     return (
@@ -737,28 +1257,64 @@ export const VaultPage: React.FC = () => {
         </div>
 
         {!showAddForm && (
-          <button
-            onClick={() => {
-              setShowAddForm(true);
-              setError(null);
-            }}
-            className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-medium transition-colors text-sm"
-          >
-            <Plus size={16} />
-            New Box
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => {
+                setShowBridge((v) => !v);
+                setError(null);
+              }}
+              className={`flex items-center gap-2 px-4 py-2 rounded-lg font-medium transition-colors text-sm ${
+                showBridge
+                  ? "bg-gray-800 text-indigo-300 border border-indigo-500/30"
+                  : "bg-gray-800 hover:bg-gray-700 text-gray-300"
+              }`}
+            >
+              <Download size={16} />
+              Import from Addon
+            </button>
+            <button
+              onClick={() => {
+                setShowAddForm(true);
+                setError(null);
+              }}
+              className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-medium transition-colors text-sm"
+            >
+              <Plus size={16} />
+              New Box
+            </button>
+          </div>
         )}
       </div>
 
-      {/* Storage notice. Unconditional and deliberately so: box contents are
-          written to disk as plain JSON. When encryption at rest lands (#110)
-          this becomes conditional on whether the platform keychain actually
-          protected the file — until then it is simply true. */}
+      {/* Proposals (WP2): agent-submitted entries awaiting review. Placed
+          directly under the header because an unread proposal is the only
+          thing on this page with a deadline — it expires, and until it is
+          decided the agent's write has not happened. */}
+      <ProposalsPanel
+        proposals={proposals}
+        boxNames={boxNames}
+        onDecide={handleDecideProposal}
+        decidingId={decidingId}
+      />
+
+      {/* Bucket Bridge (WP3): one-way addon bucket → Vault import */}
+      {showBridge && (
+        <BucketBridgePanel
+          boxes={boxes}
+          onImported={loadData}
+        />
+      )}
+
+      {/* Storage notice. Since #110, box contents are sealed with the OS
+          keychain (safeStorage) on write. The caveat stays because the seal
+          can fail: when the platform cannot encrypt, the write falls back to
+          plaintext, so the honest statement is conditional, not absent. */}
       <div className="p-3 bg-amber-900/20 border border-amber-900/40 rounded-lg flex items-start gap-2">
         <AlertTriangle size={14} className="text-amber-400 shrink-0 mt-0.5" />
         <span className="text-sm text-amber-200/90">
-          Box contents are stored unencrypted on this device. Anyone who can
-          read your files — or a backup of them — can read your boxes.
+          Box contents are encrypted with your operating system's keychain. If
+          the keychain is unavailable, contents fall back to unencrypted
+          storage on this device.
         </span>
       </div>
 

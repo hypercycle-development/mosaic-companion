@@ -134,6 +134,7 @@ export const AIAgentsSettings: React.FC<AIAgentsSettingsProps> = ({
       try {
         const servers = await window.electronAPI.mcpAPI.listServers();
         for (const s of servers || []) {
+          if (s.name === "MosaicTerminal") continue;
           merged.set(s.name, {
             name: s.name,
             displayName: s.name,
@@ -780,6 +781,23 @@ export const AIAgentsSettings: React.FC<AIAgentsSettingsProps> = ({
                         )}
                       </label>
                     )}
+
+                    {/* Privileged Terminal access: explicit opt-in only. */}
+                    <div className="mb-3 rounded-lg border border-amber-900/50 bg-amber-950/20 p-3">
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={agent.terminalAccess === true}
+                          onChange={(e) => updateAgent(agent.id, { terminalAccess: e.target.checked })}
+                          className="accent-amber-500"
+                        />
+                        <span className="text-sm text-gray-200">Terminal access</span>
+                      </label>
+                      <p className="text-xs text-gray-500 mt-1">
+                        Explicitly allow this agent to use MosaicTerminal. Disabled by default;
+                        separate from general MCP tool access.
+                      </p>
+                    </div>
 
                     {/* Per-agent tool filtering (token minimization) */}
                     {availableToolServers.length > 0 && (

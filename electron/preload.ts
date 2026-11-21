@@ -389,6 +389,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ) => ipcRenderer.invoke("vault:update-entry", boxId, entryId, updates),
     deleteEntry: (boxId: string, entryId: string) =>
       ipcRenderer.invoke("vault:delete-entry", boxId, entryId),
+    // Bucket bridge (addon bucket → Vault import)
+    listImportableBuckets: () =>
+      ipcRenderer.invoke("vault:list-importable-buckets"),
+    importBucket: (request: unknown) =>
+      ipcRenderer.invoke("vault:import-bucket", request),
+    // Proposals (WP2): agent → user review flow
+    listProposals: (status?: "pending" | "approved" | "rejected") =>
+      ipcRenderer.invoke("vault:list-proposals", status),
+    decideProposal: (proposalId: string, decision: "approve" | "reject") =>
+      ipcRenderer.invoke("vault:decide-proposal", proposalId, decision),
   },
 });
 

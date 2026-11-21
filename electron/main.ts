@@ -1,6 +1,5 @@
-import { app, BrowserWindow, clipboard, ipcMain, IpcMainInvokeEvent, powerMonitor, protocol, net } from "electron";
+import { app, BrowserWindow, clipboard, ipcMain, IpcMainInvokeEvent, IpcMainEvent, powerMonitor, protocol, net } from "electron";
 import path from "path";
-import { fileURLToPath } from "url";
 import fs from "fs";
 import {
   checkForUpdates,
@@ -36,11 +35,18 @@ import {
   deleteAllAgentHistories,
   getErrorMessage,
 } from "./utils/index";
-import { mcpClient, setMainWindow as mcpSetMainWindow, initPlugins } from "./integrations/mcp/index";
-import { initializeTools, cleanupTools } from "./integrations/tools";
-import { initMosaicBot } from "./integrations/mosaicbot/src/main/index";
+import { mcpClient, setMainWindow as mcpSetMainWindow, setAuthorizationPolicy as mcpSetAuthorizationPolicy, initPlugins } from "./integrations/mcp/index";
+import { initializeTools, cleanupTools, registry } from "./integrations/tools";
+import {
+  initMosaicBot,
+  setHeartbeatCuratorCaller,
+  makeRegistryCuratorCaller,
+  setHeartbeatKnowledgeRetriever,
+  makeRegistryKnowledgeRetriever,
+} from "./integrations/mosaicbot/src/main/index";
 import { initChat, setMainWindow as setChatMainWindow, stopChat } from "./integrations/chat/index";
 import { initIDE, cleanupIDE } from "./integrations/ide/index";
+import { setTerminalAuthorization } from "./integrations/ide/terminal";
 // Plugin IPC handler registrations
 // HyperInsight is no longer a static core plugin — it's
 // carried entirely by its own addon (mosaic-open-platform/addons/hyperinsight),
@@ -98,14 +104,6 @@ import {
   loadConfig,
   saveConfig,
   setActiveNetwork,
-  setCustomRpc,
-  addToken,
-  updateToken,
-  deleteToken,
-  setTransferLimit,
-  removeTransferLimit,
-  addBannedAddress,
-  removeBannedAddress,
   updateSafetySettings,
   type Web3Config,
   type NetworkId,
@@ -134,6 +132,8 @@ import {
   vaultConfigError,
 } from "./integrations/vault";
 import type { VaultBox } from "./integrations/vault/types";
+import { listImportableBuckets, importBucketToVault } from "./integrations/vault/bucket-bridge";
+import { listProposals, decideProposal } from "./integrations/vault/proposals";
 import {
   type AIAgent,
   agentsHistoryPath,
@@ -142,7 +142,6 @@ import {
   writeAgents,
   validateActiveHypercycleAgent,
   validateAgentsListForActivation,
-  ensureAgentHistoryDir,
 } from "./agents";
 
 // =============================================================================
@@ -234,6 +233,27 @@ if (process.env.MOSAIC_USER_DATA_DIR) {
 // Window Management
 // =============================================================================
 let mainWindow: BrowserWindow | null = null;
+let secureImportWindow: BrowserWindow | null = null;
+
+function isTrustedMainRenderer(event: IpcMainInvokeEvent | IpcMainEvent): boolean {
+  const win = mainWindow;
+  return !!win &&
+    !win.isDestroyed() &&
+    !win.webContents.isDestroyed() &&
+    event.sender.id === win.webContents.id &&
+    !!event.senderFrame &&
+    event.senderFrame === win.webContents.mainFrame;
+}
+
+function isTrustedSecureImportRenderer(event: IpcMainInvokeEvent | IpcMainEvent): boolean {
+  const win = secureImportWindow;
+  return !!win &&
+    !win.isDestroyed() &&
+    !win.webContents.isDestroyed() &&
+    event.sender.id === win.webContents.id &&
+    !!event.senderFrame &&
+    event.senderFrame === win.webContents.mainFrame;
+}
 let mosaicBotStop: (() => Promise<void>) | null = null;
 
 function getIconPath(): string {
@@ -318,6 +338,32 @@ function createWindow(urlToLoad: string | null = null): BrowserWindow {
   })
 
   mainWindow = win;
+
+  const isAgentAllowedForServer = (agentId: string, serverName: string): boolean => {
+    try {
+      const agent = readAgentsStored().find((entry) => String(entry.id) === agentId);
+      if (!agent) return false;
+
+      // Terminal requires explicit per-agent opt-in; legacy allowlists never grant it.
+      if (serverName === "MosaicTerminal") return agent.terminalAccess === true;
+
+      const allowedServers = agent.allowedServers;
+      // Preserve legacy behavior: missing or empty allowlists mean unrestricted.
+      if (allowedServers === undefined || allowedServers === null) return true;
+      if (!Array.isArray(allowedServers)) return false;
+      if (!allowedServers.every((server: unknown) => typeof server === "string")) return false;
+      return allowedServers.length === 0 || allowedServers.includes(serverName);
+    } catch (error) {
+      console.error("[Tool Authorization] Agent authorization lookup failed:", error);
+      return false;
+    }
+  };
+
+  registry.setAuthorizationPolicy(win.webContents.id, isAgentAllowedForServer);
+  mcpSetAuthorizationPolicy(win.webContents.id, isAgentAllowedForServer);
+  setTerminalAuthorization(win.webContents.id);
+  mcpSetMainWindow(win);
+
   return win;
 }
 
@@ -346,13 +392,30 @@ function recreateWindow(): void {
 // =============================================================================
 // App Lifecycle
 // =============================================================================
-app.on("before-quit", () => {
-  mcpClient.disconnectAll();
-  cleanupTools().catch(console.error);
-  if (mosaicBotStop) mosaicBotStop().catch(console.error);
+let isShuttingDown = false;
+
+app.on("before-quit", (event) => {
+  if (isShuttingDown) return;
+
+  event.preventDefault();
+  isShuttingDown = true;
+
   stopChat();
   cleanupIDE();
-  deactivateAll().catch((e) => console.error("[Addons] Deactivate-all failed:", e));
+
+  void Promise.allSettled([
+    Promise.resolve().then(() => mcpClient.disconnectAll()),
+    Promise.resolve().then(() => cleanupTools()),
+    Promise.resolve().then(() => mosaicBotStop?.()),
+    Promise.resolve().then(() => deactivateAll()),
+  ]).then((results) => {
+    results.forEach((result, index) => {
+      if (result.status === "rejected") {
+        console.error(`[Shutdown] Cleanup task ${index + 1} failed:`, result.reason);
+      }
+    });
+    app.quit();
+  });
 });
 
 // Suppress ERR_ABORTED errors from webviews
@@ -407,7 +470,6 @@ app.whenReady().then(() => {
   }
 
   const win = createWindow();
-  mcpSetMainWindow(win);
   setChatMainWindow(win);
 
   // ==========================================================================
@@ -614,8 +676,29 @@ app.whenReady().then(() => {
   initChat();
   initIDE();
 
-  // Initialize tool registry
-  initializeTools().catch((e) => console.error("[Tools] Init failed:", e));
+  // Initialize tool registry, then wire the Memory Curator transport for the
+  // heartbeat (ext:memory-curator:inject routed through the ToolRegistry).
+  // Fail-soft by construction: if the tool is not launched (or not installed),
+  // executeTool returns { success: false }, the caller throws, and inject.ts
+  // falls back to the naive "## Recalled Memory" block — same behaviour as an
+  // unwired curator. The first heartbeat tick is minutes away, so the
+  // async gap between initializeTools() and this .then() is harmless.
+  initializeTools()
+    .then(() => {
+      const registryExec = (
+        fullName: string,
+        args: Record<string, unknown>,
+        context?: { agentId?: string },
+      ) => registry.executeTool(fullName, args, context);
+
+      setHeartbeatCuratorCaller(
+        makeRegistryCuratorCaller(registryExec),
+      );
+      setHeartbeatKnowledgeRetriever(
+        makeRegistryKnowledgeRetriever(registryExec),
+      );
+    })
+    .catch((e) => console.error("[Tools] Init failed:", e));
 
   // Initialize MosaicBot agent subsystem
   initMosaicBot().then((bot) => {
@@ -989,11 +1072,13 @@ ipcMain.handle("gmail:set-auto-mark-read", (_event, enabled) => {
 });
 
 // Web3 Config Handlers (direct access for UI)
-ipcMain.handle("web3:get-config", async () => {
+ipcMain.handle("web3:get-config", async (event: IpcMainInvokeEvent) => {
+  if (!isTrustedMainRenderer(event)) return null;
   return loadConfig();
 });
 
-ipcMain.handle("web3:update-config", async (_event, updates: Partial<Web3Config>) => {
+ipcMain.handle("web3:update-config", async (event: IpcMainInvokeEvent, updates: Partial<Web3Config>) => {
+  if (!isTrustedMainRenderer(event)) return { success: false, error: "FORBIDDEN" };
   try {
     const config = loadConfig();
     const prevTodaHost = config.networks.toda?.twinHostname?.trim() ?? "";
@@ -1039,7 +1124,8 @@ ipcMain.handle("web3:update-config", async (_event, updates: Partial<Web3Config>
 });
 
 // TODA Twin config (API key stored separately, encrypted)
-ipcMain.handle("web3:save-toda-api-key", async (_event, apiKey: string) => {
+ipcMain.handle("web3:save-toda-api-key", async (event: IpcMainInvokeEvent, apiKey: string) => {
+  if (!isTrustedMainRenderer(event)) return { success: false, error: "FORBIDDEN" };
   try {
     if (!apiKey?.trim()) return { success: false, error: "API key is required." };
     const saved = saveTodaApiKey(apiKey.trim());
@@ -1055,17 +1141,20 @@ ipcMain.handle("web3:save-toda-api-key", async (_event, apiKey: string) => {
   }
 });
 
-ipcMain.handle("web3:delete-toda-api-key", async () => {
+ipcMain.handle("web3:delete-toda-api-key", async (event: IpcMainInvokeEvent) => {
+  if (!isTrustedMainRenderer(event)) return { success: false, error: "FORBIDDEN" };
   const ok = deleteTodaApiKey();
   if (ok) clearTodaTwinInfoAddress();
   return { success: ok };
 });
 
-ipcMain.handle("web3:toda-has-config", async () => {
+ipcMain.handle("web3:toda-has-config", async (event: IpcMainInvokeEvent) => {
+  if (!isTrustedMainRenderer(event)) return { configured: false };
   return { configured: hasTodaConfig() };
 });
 
-ipcMain.handle("web3:sign-hypercycle-nonce", async (_event, nonce: string) => {
+ipcMain.handle("web3:sign-hypercycle-nonce", async (event: IpcMainInvokeEvent, nonce: string) => {
+  if (!isTrustedMainRenderer(event)) return null;
   return signHypercycleNonceWithWallet(typeof nonce === "string" ? nonce : "");
 });
 
@@ -1077,7 +1166,8 @@ function isValidPrivateKey(key: string): boolean {
   return /^[a-fA-F0-9]{64}$/.test(hex);
 }
 
-ipcMain.handle("web3:import-from-clipboard", async () => {
+ipcMain.handle("web3:import-from-clipboard", async (event: IpcMainInvokeEvent) => {
+  if (!isTrustedMainRenderer(event)) return { success: false, error: "FORBIDDEN" };
   try {
     const text = clipboard.readText();
     if (!isValidPrivateKey(text)) {
@@ -1091,7 +1181,8 @@ ipcMain.handle("web3:import-from-clipboard", async () => {
   }
 });
 
-ipcMain.handle("web3:import-wallet-secure", async (_event, privateKey: string) => {
+ipcMain.handle("web3:import-wallet-secure", async (event: IpcMainInvokeEvent, privateKey: string) => {
+  if (!isTrustedSecureImportRenderer(event)) return { success: false, error: "FORBIDDEN" };
   try {
     if (!isValidPrivateKey(privateKey)) {
       return { success: false, error: "Invalid private key format." };
@@ -1104,14 +1195,25 @@ ipcMain.handle("web3:import-wallet-secure", async (_event, privateKey: string) =
 
 const SECURE_IMPORT_HTML = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>Import Wallet</title><style>*{box-sizing:border-box}body{font-family:system-ui,sans-serif;background:#0f0f0f;color:#e5e5e5;padding:24px;margin:0;min-width:360px}h2{font-size:1rem;margin:0 0 16px;color:#a3a3a3}input{width:100%;padding:12px;background:#171717;border:1px solid #404040;border-radius:8px;color:#e5e5e5;font-family:monospace;font-size:13px;margin-bottom:12px}input:focus{outline:none;border-color:#6366f1}button{width:100%;padding:12px;background:#6366f1;border:none;border-radius:8px;color:#fff;font-weight:600;cursor:pointer}button:hover{background:#4f46e5}.hint{font-size:11px;color:#737373;margin-top:8px}</style></head><body><h2>Import private key</h2><p class="hint">Paste your key here. It is sent directly to the main process.</p><input type="password" id="key" placeholder="0x..." autocomplete="off"/><button id="submit">Import</button><script>document.getElementById("submit").onclick=async()=>{const k=document.getElementById("key").value.trim();if(!k)return;const b=document.getElementById("submit");b.disabled=true;try{const r=await window.secureWalletImport.submit(k);r.success?window.close():alert(r.error||"Import failed")}catch{alert("Import failed")}b.disabled=false}<\/script></body></html>`;
 
-ipcMain.on("web3:wallet-imported", () => {
+ipcMain.on("web3:wallet-imported", (event: IpcMainEvent) => {
+  if (!isTrustedSecureImportRenderer(event)) {
+    console.warn("[Web3 Security] Rejected wallet-imported event from untrusted renderer.");
+    return;
+  }
   mainWindow?.webContents.send("wallet:imported");
   // addonAPI.wallet:changed (wallet:read) — same trigger point as
   // the core-renderer "wallet:imported" notice above.
   broadcastAddonEvent("wallet:changed", { address: getWalletAddress() });
 });
 
-ipcMain.handle("web3:open-secure-import-window", async () => {
+ipcMain.handle("web3:open-secure-import-window", async (event: IpcMainInvokeEvent) => {
+  if (!isTrustedMainRenderer(event)) return { success: false, error: "FORBIDDEN" };
+
+  if (secureImportWindow && !secureImportWindow.isDestroyed()) {
+    secureImportWindow.focus();
+    return { success: true };
+  }
+
   const preloadPath = path.join(__dirname, "secure-wallet-import-preload.js");
   const win = new BrowserWindow({
     width: 420,
@@ -1126,8 +1228,13 @@ ipcMain.handle("web3:open-secure-import-window", async () => {
       sandbox: true,
     },
   });
+  secureImportWindow = win;
+  win.on("closed", () => {
+    if (secureImportWindow === win) secureImportWindow = null;
+  });
   win.setMenuBarVisibility(false);
   win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(SECURE_IMPORT_HTML));
+  return { success: true };
 });
 
 // Theme Handlers
@@ -1193,7 +1300,10 @@ ipcMain.handle("vault:get-box", async (_event: IpcMainInvokeEvent, id: string) =
 
 ipcMain.handle(
   "vault:add-box",
-  async (_event: IpcMainInvokeEvent, input: Partial<Omit<VaultBox, "id" | "createdAt" | "updatedAt">>) => {
+  async (event: IpcMainInvokeEvent, input: Partial<Omit<VaultBox, "id" | "createdAt" | "updatedAt">>) => {
+    // §9 IPC trust boundary (write channel): only the main window's main
+    // frame may create boxes. Addons have no vault channel by design.
+    if (!isTrustedMainRenderer(event)) throw new Error("FORBIDDEN");
     return addBox(input);
   },
 );
@@ -1237,6 +1347,64 @@ ipcMain.handle(
   "vault:delete-entry",
   async (_event: IpcMainInvokeEvent, boxId: string, entryId: string) => {
     return deleteEntry(boxId, entryId);
+  },
+);
+
+// Bucket bridge (addon bucket → Vault import). §9 IPC trust boundary: both
+// channels are user-only — calls from any sender/frame other than the main
+// window's main frame are rejected before any bucket read or vault write.
+// The request is still untrusted renderer input; importBucketToVault
+// re-validates it before any read/write (§7).
+ipcMain.handle("vault:list-importable-buckets", async (event: IpcMainInvokeEvent) => {
+  if (!isTrustedMainRenderer(event)) return [];
+  return listImportableBuckets();
+});
+
+ipcMain.handle(
+  "vault:import-bucket",
+  async (event: IpcMainInvokeEvent, request: unknown) => {
+    if (!isTrustedMainRenderer(event)) return { success: false, error: "FORBIDDEN" };
+    return importBucketToVault(request);
+  },
+);
+
+// Vault proposal queue (vault-proposal-workflow-design, WP2). Both channels
+// are user-only (design §5): the queue is reviewed and decided by the user in
+// the main window's main frame. Agents have no path to these channels — they
+// submit through the vault tool module, which calls proposeEntry directly in
+// the main process and exposes no listing or decision capability.
+ipcMain.handle(
+  "vault:list-proposals",
+  async (event: IpcMainInvokeEvent, status: unknown) => {
+    if (!isTrustedMainRenderer(event)) return [];
+    // Optional status filter from the renderer — validated before use.
+    if (
+      status !== undefined &&
+      status !== "pending" &&
+      status !== "approved" &&
+      status !== "rejected"
+    ) {
+      return [];
+    }
+    const proposals = listProposals();
+    return status ? proposals.filter((p) => p.status === status) : proposals;
+  },
+);
+
+ipcMain.handle(
+  "vault:decide-proposal",
+  async (event: IpcMainInvokeEvent, proposalId: unknown, decision: unknown) => {
+    // §5 IPC trust boundary: only the main window's main frame may decide.
+    // Incoming data is validated here before the queue is touched;
+    // decideProposal re-validates queue state (TTL, current status).
+    if (!isTrustedMainRenderer(event)) return { success: false, error: "FORBIDDEN" };
+    if (typeof proposalId !== "string" || proposalId.length === 0) {
+      return { success: false, error: "Missing proposalId" };
+    }
+    if (decision !== "approve" && decision !== "reject") {
+      return { success: false, error: "Decision must be 'approve' or 'reject'" };
+    }
+    return decideProposal(proposalId, decision);
   },
 );
 

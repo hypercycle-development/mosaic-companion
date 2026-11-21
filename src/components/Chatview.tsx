@@ -306,22 +306,128 @@ const truncateToolOutput = (text: string, toolName: string): string => {
  */
 const compactMessages = (msgs: ChatMessage[]): ChatMessage[] => {
   if (msgs.length <= MESSAGE_WINDOW) return msgs;
-  const head = msgs.slice(0, 1);
-  const older = msgs.slice(1, msgs.length - MESSAGE_WINDOW);
-  const recent = msgs.slice(msgs.length - MESSAGE_WINDOW);
-  const summarized: ChatMessage[] = older.map((m, i) => ({
-    id: m.id || `compacted-${i}`,
-    role: m.role === "assistant" ? "assistant" : "user",
-    content:
-      m.role === "assistant"
-        ? `[Earlier assistant reply, compacted]`
-        : `[Earlier user message, compacted] ${m.content.slice(0, 80)}`,
-    timestamp: m.timestamp,
-    agentId: m.agentId,
-  }));
-  return [...head, ...summarized, ...recent];
-};
 
+  // Preserve the first message, normally the system context.
+  let recentStart = Math.max(1, msgs.length - MESSAGE_WINDOW);
+
+  // Never start the recent window inside a native tool-call group.
+  let adjusted = true;
+  while (adjusted) {
+    adjusted = false;
+
+    for (let i = 1; i < recentStart; i++) {
+      const message = msgs[i];
+
+      if (message.role !== "assistant" || !message.toolCalls?.length) {
+        continue;
+      }
+
+      let groupEnd = i;
+      let cursor = i + 1;
+
+      while (cursor < msgs.length && msgs[cursor].role === "tool") {
+        groupEnd = cursor;
+        cursor++;
+      }
+
+      if (groupEnd >= recentStart) {
+        recentStart = i;
+        adjusted = true;
+        break;
+      }
+    }
+  }
+
+  const summarized: ChatMessage[] = [];
+  let index = 1;
+
+  while (index < recentStart) {
+    const message = msgs[index];
+
+    // Compact an entire old native tool-call group into one ordinary
+    // user summary. Do not retain native tool metadata in the summary.
+    if (message.role === "assistant" && message.toolCalls?.length) {
+      const results: ChatMessage[] = [];
+      let cursor = index + 1;
+
+      while (cursor < recentStart && msgs[cursor].role === "tool") {
+        results.push(msgs[cursor]);
+        cursor++;
+      }
+
+      const summaryLines = message.toolCalls.map((call) => {
+        const result = results.find(
+          (item) => item.toolCallId === call.id
+        );
+
+        const preview = result
+          ? result.content.slice(0, 240)
+          : "[No matching tool result stored]";
+
+        return `- ${call.name}: ${preview}`;
+      });
+
+      summarized.push({
+        id: `compacted-${message.id}`,
+        role: "user",
+        content:
+          "[Earlier tool interaction, compacted]\n" +
+          summaryLines.join("\n"),
+        timestamp: message.timestamp,
+        agentId: message.agentId,
+      });
+
+      index = cursor;
+      continue;
+    }
+
+    // Convert any old orphaned tool result into a plain summary.
+    // Its invalid native toolCallId must not survive compaction.
+    if (message.role === "tool") {
+      summarized.push({
+        id: `compacted-${message.id}`,
+        role: "user",
+        content:
+          `[Earlier orphaned tool result, compacted] ${message.content.slice(0, 160)}`,
+        timestamp: message.timestamp,
+        agentId: message.agentId,
+      });
+
+      index++;
+      continue;
+    }
+
+    const role: ChatMessage["role"] =
+      message.role === "assistant"
+        ? "assistant"
+        : message.role === "system"
+          ? "system"
+          : "user";
+
+    const content =
+      role === "assistant"
+        ? "[Earlier assistant reply, compacted]"
+        : role === "system"
+          ? "[Earlier system context, compacted]"
+          : `[Earlier user message, compacted] ${message.content.slice(0, 80)}`;
+
+    summarized.push({
+      id: `compacted-${message.id}`,
+      role,
+      content,
+      timestamp: message.timestamp,
+      agentId: message.agentId,
+    });
+
+    index++;
+  }
+
+  return [
+    ...msgs.slice(0, 1),
+    ...summarized,
+    ...msgs.slice(recentStart),
+  ];
+};
 export const ChatView: React.FC<ChatViewProps> = ({
   onNavigate,
   onCreateNewChatTab,
@@ -657,7 +763,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       };
       const errorSession = {
         ...currentSession,
-        messages: [...stripSystemContext(currentMessages), errorMsg],
+        messages: [...stripSystemContext(currentSession.messages), errorMsg],
         updatedAt: Date.now(),
       };
       setSessions((prev) =>
@@ -758,7 +864,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             // Persist assistant(tool_calls) + tool results, then recurse.
             // Recursion keeps currentMessages (incl. system context) like the text path;
             // only the persisted session is stripped.
-            const persistMessages = stripSystemContext(currentMessages);
+            const persistMessages = stripSystemContext(currentSession.messages);
             const nextMessages = [...persistMessages, assistantMsg, ...toolMsgs];
             const nextSession = {
               ...currentSession,
@@ -777,7 +883,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
               return;
             }
 
-            await processAIResponse(nextSession, [...compactMessages(currentMessages), assistantMsg, ...toolMsgs], depth + 1, nativeTools);
+            const aiMessages = compactMessages([
+
+              ...currentMessages,
+
+              assistantMsg,
+
+              ...toolMsgs,
+
+            ]);
+
+            await processAIResponse(nextSession, aiMessages, depth + 1, nativeTools);
             return;
           }
 
@@ -849,7 +965,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
              };
 
              // Commit cleaned assistant message + tool output together (single render)
-             const persistMessages = stripSystemContext(currentMessages);
+             const persistMessages = stripSystemContext(currentSession.messages);
              const nextMessages = [...persistMessages, cleanedAssistantMsg, toolMsg];
              const nextSession = {
                  ...currentSession,
@@ -869,7 +985,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
              // "analyze" (default) = send data back to agent for commentary
              // Keep system context for the AI on the recursive call
-             const aiMessages = [...compactMessages(currentMessages), cleanedAssistantMsg, toolMsg];
+             const aiMessages = compactMessages([
+               ...currentMessages,
+               cleanedAssistantMsg,
+               toolMsg,
+             ]);
              await processAIResponse(nextSession, aiMessages, depth + 1, nativeTools);
              return;
           }
@@ -893,7 +1013,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             }
           }
 
-          const persistMessages = stripSystemContext(currentMessages);
+          const persistMessages = stripSystemContext(currentSession.messages);
           const messagesWithAssistant = [...persistMessages, {
             ...assistantMsg,
             content: finalContent,
@@ -1098,21 +1218,32 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const regenerateLastResponse = () => {
     if (!activeSession || activeSession.messages.length < 2) return;
 
-    const messagesWithoutLast = activeSession.messages.slice(0, -1);
-    const lastUserMessage = messagesWithoutLast[messagesWithoutLast.length - 1];
+    const messages = activeSession.messages;
+    let lastUserIndex = -1;
 
-    if (lastUserMessage?.role === "user") {
-      const updatedSession = {
-        ...activeSession,
-        messages: messagesWithoutLast,
-        updatedAt: Date.now(),
-      };
-      setSessions((prev) =>
-        prev.map((s) => (s.id === activeSession.id ? updatedSession : s)),
-      );
-      saveSession(updatedSession);
-      setInput(lastUserMessage.content);
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === "user") {
+        lastUserIndex = i;
+        break;
+      }
     }
+
+    if (lastUserIndex === -1) return;
+
+    const lastUserMessage = messages[lastUserIndex];
+    const messagesWithoutResponse = messages.slice(0, lastUserIndex + 1);
+
+    const updatedSession = {
+      ...activeSession,
+      messages: messagesWithoutResponse,
+      updatedAt: Date.now(),
+    };
+
+    setSessions((prev) =>
+      prev.map((s) => (s.id === activeSession.id ? updatedSession : s)),
+    );
+    saveSession(updatedSession);
+    setInput(lastUserMessage.content);
   };
 
   // No active agents view
@@ -1332,7 +1463,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         <div className="max-w-[90%]">
                           <ToolChip label="Tool result" detail={message.content || "(empty)"} />
                           {message.uiBlocks && message.uiBlocks.length > 0 && (
-                            <ToolUIRenderer blocks={message.uiBlocks} />
+                            <ToolUIRenderer
+                              blocks={message.uiBlocks}
+                              onAction={async (action, args) => {
+                                if (!message.agentId) {
+                                  console.error("[ChatView] Blocked UI action: message has no agentId");
+                                  return;
+                                }
+                                await executeToolCall({
+                                  type: "TOOL_CALL",
+                                  params: {
+                                    server: action.server,
+                                    tool: action.tool,
+                                    args,
+                                  },
+                                  cleanResponse: "",
+                                }, message.agentId);
+                              }}
+                            />
                           )}
                           {message.mediaUrls && message.mediaUrls.length > 0 && (
                             <MediaDisplay mediaUrls={message.mediaUrls} autoDisplay={autoDisplayMedia} />
@@ -1355,7 +1503,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         <div className="max-w-[90%]">
                           <RenderMessageContent content={message.content} role="user" />
                           {message.uiBlocks && message.uiBlocks.length > 0 && (
-                            <ToolUIRenderer blocks={message.uiBlocks} />
+                            <ToolUIRenderer
+                              blocks={message.uiBlocks}
+                              onAction={async (action, args) => {
+                                if (!message.agentId) {
+                                  console.error("[ChatView] Blocked UI action: message has no agentId");
+                                  return;
+                                }
+                                await executeToolCall({
+                                  type: "TOOL_CALL",
+                                  params: {
+                                    server: action.server,
+                                    tool: action.tool,
+                                    args,
+                                  },
+                                  cleanResponse: "",
+                                }, message.agentId);
+                              }}
+                            />
                           )}
                           {message.mediaUrls && message.mediaUrls.length > 0 && (
                             <MediaDisplay mediaUrls={message.mediaUrls} autoDisplay={autoDisplayMedia} />
@@ -1416,7 +1581,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           )}
                         </div>
                         {message.role === "assistant" && message.uiBlocks && message.uiBlocks.length > 0 && (
-                          <ToolUIRenderer blocks={message.uiBlocks} />
+                          <ToolUIRenderer
+                              blocks={message.uiBlocks}
+                              onAction={async (action, args) => {
+                                if (!message.agentId) {
+                                  console.error("[ChatView] Blocked UI action: message has no agentId");
+                                  return;
+                                }
+                                await executeToolCall({
+                                  type: "TOOL_CALL",
+                                  params: {
+                                    server: action.server,
+                                    tool: action.tool,
+                                    args,
+                                  },
+                                  cleanResponse: "",
+                                }, message.agentId);
+                              }}
+                            />
                         )}
                         {message.role === "assistant" && message.failedUIBlockCount && message.failedUIBlockCount > 0 && !message.uiBlocks?.length && (
                           <FailedBlockChip count={message.failedUIBlockCount} snippets={message.failedUIRawSnippets} />

@@ -20,12 +20,11 @@ export const ToolForm: React.FC<FormBlock & { onAction?: ToolUIActionHandler }> 
     setSubmitting(true);
     try {
       const args = { ...submitAction.args, ...values };
-      if (onAction) {
-        await onAction(submitAction, args);
-      } else {
-        const fullToolName = `${submitAction.server}:${submitAction.tool}`;
-        await (window as any).electronAPI?.tools?.execute?.(fullToolName, args);
+      if (!onAction) {
+        console.error("[ToolUI] Blocked form action: missing authorized handler");
+        return;
       }
+      await onAction(submitAction, args);
     } finally {
       setSubmitting(false);
     }

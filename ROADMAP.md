@@ -1,6 +1,6 @@
 # Roadmap
 
-Last updated: 2026-08-27.
+Last updated: 2026-11-20.
 
 This describes direction, not delivery commitments. MosAIc Companion is
 maintained by a very small team; what gets done is bounded by that more than by
@@ -84,6 +84,43 @@ planning. Two unrelated contributors needed the same things, independently:
 - **Code signing and notarization** ([#111](https://github.com/hypercycle-development/mosaic-companion/issues/111))**.** Releases are unsigned on every platform, so
   macOS and Windows warn on first run.
 - **Linux builds** ([#112](https://github.com/hypercycle-development/mosaic-companion/issues/112))**.** Published, but broken on arm64.
+
+### Vault proposal and approval workflow
+
+Design approved 2026-11-20 — see
+[`docs/vault-proposal-workflow-design.md`](docs/vault-proposal-workflow-design.md).
+Agents can read the Vault today but cannot write; this work adds a proposal
+channel: an agent proposes an entry, the user approves or rejects it in the
+Vault UI, and only the user's decision ever writes. A proposal is data, not
+action — it is stored pending in `vault-proposals.json` and enters the Vault
+only through the existing guarded write path, with proposal provenance
+recorded on the entry.
+
+Approved limits: 14-day pending TTL; 30-day rejection memory keyed by agent +
+box + content hash; 20 pending proposals per agent; 256 KB per proposal; and a
+1 MB total cap on the proposals file. When the cap is reached, new proposals
+are refused with an explicit error — pending proposals are never silently
+discarded to make room. Rejected proposals remain visible in the Vault page
+history and can be restored or resubmitted only by the user.
+
+Work packages, in sequence:
+
+- **WP1 — Proposals store.** Data model, validation (box exists and is
+  readable, quotas, dedup), TTL and rejection memory in
+  `electron/integrations/vault/proposals.ts`; extend `VaultEntrySource` in
+  `types.ts` with the proposal variant.
+- **WP2 — Renderer IPC.** `vault:list-proposals` and `vault:decide-proposal`
+  in `electron/main.ts`, exposed via preload to the trusted renderer only.
+- **WP3 — Agent tool.** `vault.propose_entry` in the tool registry — the only
+  new agent-facing call, and it can never write.
+- **WP4 — Vault page UI.** Pending list with approve/reject, rejected history
+  with dates and status, user-driven restore.
+- **WP5 — Tests and docs.** `tests/vault/proposals.test.ts` and the proposals
+  section in `docs/vault.md`.
+
+All five work packages (WP1–WP5) are implemented: the proposals store, renderer IPC, `vault.propose_entry`, the Vault page proposals section, and the tests plus `docs/vault.md` coverage. Non-goals carried from the design: no automatic or batch
+approval, no box creation or deletion via proposals, no changes to the
+completed Bucket Bridge.
 
 ## Next
 

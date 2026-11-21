@@ -854,8 +854,8 @@ export function extractTokenFromAimResponse(body: unknown): string | null {
 
 export interface HypercycleStreamCallbacks {
     onToken: (chunk: string) => void;
-    onComplete: (fullText: string) => void;
-    onError: (err: Error) => void;
+    onComplete: (fullText: string) => void | Promise<void>;
+    onError: (err: Error) => void | Promise<void>;
 }
 
 function extractTextDeltaFromStreamJson(obj: unknown): string {
@@ -992,7 +992,7 @@ export async function consumeHypercycleStream(options: {
 
     if (!resp.body) {
         const t = errText;
-        options.callbacks.onComplete(t);
+        await options.callbacks.onComplete(t);
         return t;
     }
 
@@ -1092,11 +1092,11 @@ export async function consumeHypercycleStream(options: {
             }
         }
 
-        options.callbacks.onComplete(full);
+        await options.callbacks.onComplete(full);
         return full;
     } catch (e) {
         const err = e instanceof Error ? e : new Error(String(e));
-        options.callbacks.onError(err);
+        await options.callbacks.onError(err);
         throw err;
     }
 }

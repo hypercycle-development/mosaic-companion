@@ -117,7 +117,7 @@ export function HypercycleBalancePanel({ agent }: { agent: AIAgentConfig }) {
           amount: humanUsdc,
           token: "USDC",
           confirmed: true,
-        });
+        }, { agentId: agent.id });
         if (!r.success) {
           setMsg(r.error ?? "USDC transfer failed.");
           toast.error(r.error ?? "Transfer failed");
@@ -152,7 +152,7 @@ export function HypercycleBalancePanel({ agent }: { agent: AIAgentConfig }) {
           amount: humanTdn,
           typeHash: HYPERCYCLE_TODA_TDN_TYPE_HASH,
           confirmed: true,
-        });
+        }, { agentId: agent.id });
         if (!r.success) {
           setMsg(r.error ?? "TDN transfer failed.");
           toast.error(r.error ?? "Transfer failed");

@@ -23,12 +23,18 @@ declare global {
     updatedAt: number;
   }
 
+  type VaultEntrySource =
+    | { via: "bridge"; owner: string; bucket: string; kind: string; itemId: string; label?: string }
+    | { via: "proposal"; agentId: string; proposalId: string }
+    | { via: "manual" };
+
   interface VaultEntry {
     id: string;
     label?: string;
     content: string;
     createdAt: number;
     updatedAt: number;
+    source?: VaultEntrySource;
   }
 
   /**
@@ -42,6 +48,67 @@ declare global {
   type BoxContentResult =
     | { state: "ok"; entries: VaultEntry[]; encrypted: boolean }
     | { state: "unreadable"; reason: string };
+
+  /**
+   * Bucket-bridge types (WP1). Mirror the shapes in
+   * `electron/integrations/vault/bucket-bridge.ts` — same pattern as
+   * `BoxContentResult` above: the renderer never imports from electron/,
+   * so the types are declared globally and kept in sync by review.
+   */
+  interface ImportableBucket {
+    owner: string;
+    /** Addon display name, for the UI. */
+    ownerName: string;
+    bucket: string;
+    kind: string;
+    /** Bucket's declared display label. */
+    label: string;
+    itemCount: number;
+    bytes: number;
+    updatedAt: string;
+  }
+
+  type ImportRequest = {
+    owner: string;
+    bucket: string;
+    kind: string;
+    target: { newBoxName: string } | { boxId: string };
+  };
+
+  interface ImportResult {
+    success: boolean;
+    boxId?: string;
+    added?: number;
+    skipped?: number;
+    error?: string;
+  }
+
+  /**
+   * Agent→user vault proposal (WP2). Mirrors `VaultProposal` in
+   * `electron/integrations/vault/proposals.ts` — same pattern as the
+   * bucket-bridge types above: the renderer never imports from electron/.
+   */
+  interface VaultProposal {
+    id: string;
+    agentId: string;
+    /** Snapshot name for display; the agent may be gone by decide time. */
+    agentName?: string;
+    boxId: string;
+    label?: string;
+    /** Finished text — never raw data/structure. */
+    content: string;
+    rationale?: string;
+    createdAt: string;
+    /** ISO — createdAt + 14 days. */
+    expiresAt: string;
+    status: "pending" | "approved" | "rejected";
+    decidedAt?: string;
+  }
+
+  type DecideProposalResult =
+    | { success: true; status: "approved"; entryId?: string }
+    | { success: true; status: "rejected" }
+    | { success: false; error: string };
 
   // Update settings configuration
   interface UpdateSettings {
@@ -341,6 +408,17 @@ declare global {
           error?: string;
         }>;
         deleteEntry: (boxId: string, entryId: string) => Promise<{ success: boolean; error?: string }>;
+        // Bucket bridge (WP1): one-way import, addon bucket → Vault box.
+        listImportableBuckets: () => Promise<ImportableBucket[]>;
+        importBucket: (request: unknown) => Promise<ImportResult>;
+        // Proposals (WP2): agent → user review flow.
+        listProposals: (
+          status?: "pending" | "approved" | "rejected",
+        ) => Promise<VaultProposal[]>;
+        decideProposal: (
+          proposalId: string,
+          decision: "approve" | "reject",
+        ) => Promise<DecideProposalResult>;
       };
 
       // HyperInsight moved wholesale into its own addon — no
@@ -503,7 +581,7 @@ declare global {
       // MCP API
       mcpAPI: {
           listServers: () => Promise<any[]>;
-          callTool: (server: string, tool: string, args: any) => Promise<{ success: boolean; result?: any; error?: string }>;
+          callTool: (server: string, tool: string, args: any, agentId?: string) => Promise<{ success: boolean; result?: any; error?: string }>;
           connect: (config: any) => Promise<{ success: boolean; error?: string }>;
           disconnect: (server: string) => Promise<{ success: boolean }>;
           readResource: (server: string, uri: string) => Promise<{ success: boolean; result?: any; error?: string }>;

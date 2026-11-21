@@ -15,12 +15,11 @@ export const ToolButton: React.FC<ButtonBlock & { onAction?: ToolUIActionHandler
   const handleClick = async () => {
     setRunning(true);
     try {
-      if (onAction) {
-        await onAction(action, action.args ?? {});
-      } else {
-        const fullToolName = `${action.server}:${action.tool}`;
-        await (window as any).electronAPI?.tools?.execute?.(fullToolName, action.args ?? {});
+      if (!onAction) {
+        console.error("[ToolUI] Blocked button action: missing authorized handler");
+        return;
       }
+      await onAction(action, action.args ?? {});
     } finally {
       setRunning(false);
     }

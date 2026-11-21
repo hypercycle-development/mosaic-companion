@@ -36,10 +36,92 @@ export interface StreamedToolCall {
 
 interface StreamCallbacks {
   onToken: (token: string) => void;
-  onComplete: (fullResponse: string) => void;
-  onError: (error: Error) => void;
+  onComplete: (fullResponse: string) => void | Promise<void>;
+  onError: (error: Error) => void | Promise<void>;
   /** Native tool calls detected in the stream (OpenAI-compatible providers only) */
   onToolCalls?: (toolCalls: StreamedToolCall[]) => void;
+}
+
+
+/**
+ * Remove invalid native tool-call groups before sending OpenAI-compatible
+ * requests. Stored conversation history is never modified.
+ */
+function sanitizeNativeToolHistory(messages: ChatMessage[]): ChatMessage[] {
+  const sanitized: ChatMessage[] = [];
+  let index = 0;
+
+  while (index < messages.length) {
+    const message = messages[index];
+
+    if (message.role === "tool") {
+      console.warn(
+        "[AIService] Skipping orphan tool result:",
+        message.toolCallId || message.id
+      );
+      index++;
+      continue;
+    }
+
+    const calls =
+      message.role === "assistant" && Array.isArray(message.toolCalls)
+        ? message.toolCalls
+        : [];
+
+    if (calls.length === 0) {
+      sanitized.push(message);
+      index++;
+      continue;
+    }
+
+    const callIds = calls.map((call) => call?.id);
+    const validCalls = callIds.every(
+      (id) => typeof id === "string" && id.trim().length > 0
+    );
+    const uniqueCallIds = new Set(callIds);
+
+    // Collect only the consecutive tool results belonging to this group.
+    let nextIndex = index + 1;
+    const results: ChatMessage[] = [];
+
+    while (
+      nextIndex < messages.length &&
+      messages[nextIndex].role === "tool"
+    ) {
+      results.push(messages[nextIndex]);
+      nextIndex++;
+    }
+
+    const resultIds = results.map((result) => result.toolCallId);
+    const validResults =
+      validCalls &&
+      uniqueCallIds.size === callIds.length &&
+      results.length === callIds.length &&
+      resultIds.every(
+        (id) =>
+          typeof id === "string" &&
+          uniqueCallIds.has(id)
+      ) &&
+      new Set(resultIds).size === callIds.length;
+
+    if (validResults) {
+      sanitized.push(message, ...results);
+    } else {
+      console.warn(
+        "[AIService] Skipping incomplete native tool-call group:",
+        { callIds, resultIds }
+      );
+
+      // Preserve any ordinary assistant text, without the invalid tool calls.
+      if (message.content?.trim()) {
+        sanitized.push({ ...message, toolCalls: undefined });
+      }
+    }
+
+    index = nextIndex;
+  }
+
+  return sanitized;
 }
 
 export class AIService {
@@ -91,6 +173,19 @@ export class AIService {
     callbacks?: StreamCallbacks,
     tools?: OpenAIToolDef[]
   ): Promise<string> {
+        const sanitizedMessages = sanitizeNativeToolHistory(messages);
+
+    console.log(
+      "[AIService] OpenAI message structure:",
+      sanitizedMessages.map((m, i) => ({
+        index: i,
+        role: m.role,
+        toolCallIds:
+          m.role === "assistant" ? m.toolCalls?.map((tc) => tc.id) : undefined,
+        toolCallId: m.role === "tool" ? m.toolCallId : undefined,
+      }))
+    );
+
     const response = await fetch(
       `${config.baseUrl || "https://api.openai.com"}/v1/chat/completions`,
       {
@@ -103,7 +198,7 @@ export class AIService {
           model: config.model,
           max_tokens: config.maxTokens || 4096,
           temperature: config.temperature || 0.7,
-          messages: messages.map((m) => {
+          messages: sanitizedMessages.map((m) => {
             // Native tool-calling protocol messages
             if (m.role === "tool") {
               return { role: "tool", content: m.content, tool_call_id: m.toolCallId };
@@ -244,68 +339,107 @@ export class AIService {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let fullResponse = "";
+    let lineBuffer = "";
     const pendingToolCalls: StreamedToolCall[] = [];
+
+    const processSseLine = (rawLine: string) => {
+      const line = rawLine.trim();
+
+      if (!line.startsWith("data:")) return;
+
+      const data = line.slice(5).trim();
+      if (!data || data === "[DONE]") return;
+
+      try {
+        const parsed = JSON.parse(data);
+        let token = "";
+
+        if (provider === "claude") {
+          if (parsed.type === "content_block_delta") {
+            token = parsed.delta?.text || "";
+          }
+        } else if (provider === "openai") {
+          token = parsed.choices?.[0]?.delta?.content || "";
+
+          // Accumulate native tool-call fragments across SSE events.
+          const tcDeltas = parsed.choices?.[0]?.delta?.tool_calls;
+
+          if (Array.isArray(tcDeltas)) {
+            for (const tc of tcDeltas) {
+              const idx = tc.index ?? 0;
+
+              if (!pendingToolCalls[idx]) {
+                pendingToolCalls[idx] = {
+                  id: "",
+                  name: "",
+                  arguments: "",
+                };
+              }
+
+              if (tc.id) pendingToolCalls[idx].id = tc.id;
+              if (tc.function?.name) {
+                pendingToolCalls[idx].name += tc.function.name;
+              }
+              if (tc.function?.arguments) {
+                pendingToolCalls[idx].arguments += tc.function.arguments;
+              }
+            }
+          }
+        } else if (provider === "gemini") {
+          token = parsed.candidates?.[0]?.content?.parts?.[0]?.text || "";
+        }
+
+        if (token) {
+          fullResponse += token;
+          callbacks.onToken(token);
+        }
+      } catch {
+        // Ignore non-JSON SSE data lines.
+      }
+    };
 
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
 
-        const chunk = decoder.decode(value, { stream: true });
-        const lines = chunk.split("\n");
+        lineBuffer += decoder.decode(value, { stream: true });
+
+        const lines = lineBuffer.split(/\r?\n/);
+        lineBuffer = lines.pop() ?? "";
 
         for (const line of lines) {
-          if (!line.startsWith("data: ")) continue;
-          const data = line.slice(6);
-          if (data === "[DONE]") continue;
-
-          try {
-            const parsed = JSON.parse(data);
-            let token = "";
-
-            if (provider === "claude") {
-              if (parsed.type === "content_block_delta") {
-                token = parsed.delta?.text || "";
-              }
-            } else if (provider === "openai") {
-              token = parsed.choices?.[0]?.delta?.content || "";
-              // Accumulate native tool call fragments across chunks
-              const tcDeltas = parsed.choices?.[0]?.delta?.tool_calls;
-              if (Array.isArray(tcDeltas)) {
-                for (const tc of tcDeltas) {
-                  const idx = tc.index ?? 0;
-                  if (!pendingToolCalls[idx]) {
-                    pendingToolCalls[idx] = { id: "", name: "", arguments: "" };
-                  }
-                  if (tc.id) pendingToolCalls[idx].id = tc.id;
-                  if (tc.function?.name) pendingToolCalls[idx].name += tc.function.name;
-                  if (tc.function?.arguments) pendingToolCalls[idx].arguments += tc.function.arguments;
-                }
-              }
-            } else if (provider === "gemini") {
-              token = parsed.candidates?.[0]?.content?.parts?.[0]?.text || "";
-            }
-
-            if (token) {
-              fullResponse += token;
-              callbacks.onToken(token);
-            }
-          } catch {
-            // Skip non-JSON lines
-          }
+          processSseLine(line);
         }
       }
 
-      if (pendingToolCalls.length > 0 && callbacks.onToolCalls) {
-        callbacks.onToolCalls(pendingToolCalls.filter(Boolean));
+      // Flush any remaining UTF-8 decoder data and final unterminated line.
+      lineBuffer += decoder.decode();
+
+      if (lineBuffer.length > 0) {
+        processSseLine(lineBuffer);
       }
-      callbacks.onComplete(fullResponse);
+
+      const completedToolCalls = pendingToolCalls.filter(Boolean);
+
+      if (completedToolCalls.some((tc) => !tc.id || !tc.name)) {
+        throw new Error(
+          "Incomplete native tool call received: missing tool-call ID or function name."
+        );
+      }
+
+      if (completedToolCalls.length > 0 && callbacks.onToolCalls) {
+        callbacks.onToolCalls(completedToolCalls);
+      }
+
+      await callbacks.onComplete(fullResponse);
       return fullResponse;
     } catch (error) {
-      callbacks.onError(error as Error);
+      await callbacks.onError(error as Error);
       throw error;
     }
   }
+
   // Handle Ollama's NDJSON stream format
   private static async handleOllamaStream(
     body: ReadableStream<Uint8Array>,
@@ -337,10 +471,10 @@ export class AIService {
         }
       }
 
-      callbacks.onComplete(fullResponse);
+      await callbacks.onComplete(fullResponse);
       return fullResponse;
     } catch (error) {
-      callbacks.onError(error as Error);
+      await callbacks.onError(error as Error);
       throw error;
     }
   }

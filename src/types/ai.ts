@@ -35,6 +35,8 @@ export interface AIAgentConfig {
    * and built-in ToolRegistry module names (e.g. "Firecrawl", "web3", "gmail").
    */
   allowedServers?: string[];
+  /** Explicit opt-in for the restricted MosaicTerminal service. Default: denied. */
+  terminalAccess?: boolean;
   richUI?: boolean; // Allow agent to render charts, tables, cards inline via <mosaic_ui>
   /**
    * Hypercycle: `toda` (default) or `basechain` — node base is scheme + host; ports are configured separately.

@@ -10,6 +10,8 @@ import {
   OrchestrationMode,
   MultiAgentState
 } from '../services/MultiAgentService';
+import { AIService } from '../services/AIService';
+import type { AIAgentConfig, ChatMessage } from '../types/ai';
 
 interface MultiAgentPanelProps {
   onRun?: (agentIds: string[], prompt: string, mode: OrchestrationMode) => void;
@@ -23,6 +25,7 @@ export const MultiAgentPanel: React.FC<MultiAgentPanelProps> = ({
   initialSelected = []
 }) => {
   const [agents, setAgents] = useState<Agent[]>([]);
+  const [agentConfigs, setAgentConfigs] = useState<AIAgentConfig[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>(initialSelected);
   const [mode, setMode] = useState<OrchestrationMode>('parallel');
   const [prompt, setPrompt] = useState('');
@@ -45,6 +48,7 @@ export const MultiAgentPanel: React.FC<MultiAgentPanelProps> = ({
         }));
         
         setAgents(mappedAgents);
+        setAgentConfigs(realAgents);
       } catch (e) {
         console.error('Failed to load agents:', e);
         setAgents(multiAgentService.getAgents());
@@ -54,10 +58,11 @@ export const MultiAgentPanel: React.FC<MultiAgentPanelProps> = ({
   }, []);
 
   useEffect(() => {
-    multiAgentService.addListener((state: MultiAgentState) => {
+    const listener = (state: MultiAgentState) => {
       setIsRunning(state.isRunning);
-    });
-    return () => multiAgentService.removeListener(() => {});
+    };
+    multiAgentService.addListener(listener);
+    return () => multiAgentService.removeListener(listener);
   }, []);
 
   const toggleAgent = (id: string) => {
@@ -94,18 +99,22 @@ export const MultiAgentPanel: React.FC<MultiAgentPanelProps> = ({
     try {
       const executeFn = async (agentId: string, prompt: string): Promise<string> => {
         const agent = agents.find(a => a.id === agentId);
+        const config = agentConfigs.find(c => c.id === agentId);
+
+        if (!config) {
+          return `Error: no configuration found for agent ${agent?.name || agentId}`;
+        }
+
+        const message: ChatMessage = {
+          id: `ma-${Date.now()}-${agentId}`,
+          role: 'user',
+          content: prompt,
+          timestamp: Date.now(),
+          agentId: agentId
+        };
+
         try {
-          const response = await fetch('http://localhost:11434/api/generate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              model: agent?.model || 'llama3',
-              prompt: prompt,
-              stream: false
-            })
-          });
-          const data = await response.json();
-          return data.response || `Response from ${agent?.name}`;
+          return await AIService.sendMessage(config, [message]);
         } catch (e) {
           return `Error from ${agent?.name}: ${e}`;
         }

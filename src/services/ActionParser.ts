@@ -72,52 +72,55 @@ function extractMosaicMediaUrls(text: string): string[] {
  * Routes to the built-in ToolRegistry first (Gmail, Web3, Vault, WASM tools).
  * Falls back to MCP servers if the module isn't found in the registry.
  */
-export async function executeToolCall(action: ParsedAction, agentId?: string): Promise<ToolCallOutput> {
+export async function executeToolCall(action: ParsedAction, agentId?: string | number): Promise<ToolCallOutput> {
   if (action.type !== "TOOL_CALL" || !action.params) {
     return { text: "Invalid tool action" };
   }
-
   const { server, tool, args } = action.params;
-  const context = agentId ? { agentId } : undefined;
+  const normalizedAgentId = agentId === undefined || agentId === null ? undefined : String(agentId);
+  const context = normalizedAgentId ? { agentId: normalizedAgentId } : undefined;
 
-  // 1. Try built-in ToolRegistry first
+  // 1. Try built-in ToolRegistry first.
   try {
     const fullToolName = `${server}:${tool}`;
     const registryResult = await (window as any).electronAPI?.tools?.execute?.(fullToolName, args || {}, context);
-    if (registryResult && registryResult.success !== undefined) {
-      if (registryResult.success) {
-        const data = registryResult.data;
-        // If data is an object with ui blocks, extract them
-        let uiBlocks: import("../components/tool-ui/types").ToolUIBlock[] | undefined;
-        let textData = data;
-        if (data && typeof data === "object" && !Array.isArray(data) && "ui" in (data as Record<string, unknown>)) {
-          const obj = data as Record<string, unknown>;
-          uiBlocks = obj.ui as import("../components/tool-ui/types").ToolUIBlock[];
-          // Remove ui from the data sent to the agent (it's for rendering, not for LLM)
-          const { ui: _, ...rest } = obj;
-          textData = Object.keys(rest).length > 0 ? rest : data;
-        }
-        // Also check top-level ui field on registryResult
-        if (!uiBlocks && registryResult.ui) {
-          uiBlocks = registryResult.ui;
-        }
-        const text = typeof textData === "string" ? textData : JSON.stringify(textData);
-        return { text, uiBlocks, displayHint: registryResult.displayHint };
+
+    if (!registryResult || registryResult.success === undefined) {
+      return { text: "Error: ToolRegistry returned an invalid response" };
+    }
+
+    if (registryResult.success) {
+      const data = registryResult.data;
+      let uiBlocks: import("../components/tool-ui/types").ToolUIBlock[] | undefined;
+      let textData = data;
+
+      if (data && typeof data === "object" && !Array.isArray(data) && "ui" in (data as Record<string, unknown>)) {
+        const obj = data as Record<string, unknown>;
+        uiBlocks = obj.ui as import("../components/tool-ui/types").ToolUIBlock[];
+        const { ui: _, ...rest } = obj;
+        textData = Object.keys(rest).length > 0 ? rest : data;
       }
-      // "not found" means the module doesn't exist in the registry — try MCP
-      if (registryResult.error?.includes("not found")) {
-        // Fall through to MCP
-      } else {
-        return { text: `Error: ${registryResult.error}` };
+
+      if (!uiBlocks && registryResult.ui) {
+        uiBlocks = registryResult.ui;
       }
+
+      const text = typeof textData === "string" ? textData : JSON.stringify(textData);
+      return { text, uiBlocks, displayHint: registryResult.displayHint };
+    }
+
+    // Only an explicit missing module permits MCP fallback.
+    if (registryResult.code !== "MODULE_NOT_FOUND") {
+      return { text: `Error: ${registryResult.error || registryResult.code || "Tool execution failed"}` };
     }
   } catch (e) {
-    console.warn(`[ActionParser] Built-in tool ${server}:${tool} failed, trying MCP:`, e);
+    console.error(`[ActionParser] ToolRegistry IPC failed for ${server}:${tool}:`, e);
+    return { text: `Error: ToolRegistry IPC failed: ${(e as Error).message}` };
   }
 
-  // 2. Fall back to MCP server
+  // 2. Fall back to MCP only after MODULE_NOT_FOUND.
   try {
-    const result = await window.electronAPI.mcpAPI.callTool(server, tool, args);
+    const result = await window.electronAPI.mcpAPI.callTool(server, tool, args, normalizedAgentId);
     if (result.success) {
       // TODO: The __payment_required interception below could be extracted into a
       // shared helper (e.g. handlePaymentRequired()) and unified with executeMCPAction
