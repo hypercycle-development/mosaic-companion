@@ -4,9 +4,12 @@
 
 The Vault is MosAIc's structured data storage system. It lets users organize information into **boxes** and control which AI agents can access each box. Agents can only read boxes they've been explicitly granted access to — this is enforced at runtime in the main process.
 
+Agents cannot write. They can only **propose** a new entry into a box they can already read; the proposal waits in a queue until the user accepts or rejects it. Nothing an agent produces reaches a box without an explicit user decision.
+
 ```
 User → creates Boxes → adds Entries → assigns Agent Access
 Agent → requests data → access checked → allowed or denied
+Agent → proposes entry → queued → user accepts (write) or rejects
 ```
 
 ---
@@ -28,6 +31,7 @@ Agent → requests data → access checked → allowed or denied
 ```
 ~/.config/mosaic-companion/
 ├── vault.json                     # Box metadata (names, descriptions, timestamps)
+├── vault-proposals.json           # Proposal queue (pending / approved / rejected)
 ├── vault-content/
 │   ├── box-1740528000000.json     # Entries for box 1
 │   ├── box-1740529000000.json     # Entries for box 2
@@ -65,6 +69,7 @@ A single piece of text content inside a box.
 | `content`   | string  | The actual text content                         |
 | `createdAt` | number  | Unix timestamp                                  |
 | `updatedAt` | number  | Unix timestamp                                  |
+| `source`    | object? | Provenance for non-manual entries. Imported: `{ via: "bridge", owner, bucket, kind, itemId }`. Accepted from an agent: `{ via: "proposal", agentId, proposalId }`. Absent on user-created entries. |
 
 ### Agent Access
 
@@ -98,9 +103,35 @@ These are called from the renderer process via `window.electronAPI.vault.*`. No 
 | `updateEntry(boxId, entryId, updates)` | box ID, entry ID, `{ content?, label? }` | `{ success, entry?, error? }` | Update an entry          |
 | `deleteEntry(boxId, entryId)`          | box ID, entry ID                         | `{ success, error? }`         | Delete an entry          |
 
+#### Proposal Queue (Agent → User)
+
+Two renderer methods back the Proposals panel in VaultPage. Both are user-only channels (`isTrustedMainRenderer`) — they are never exposed to addons or to agents, so an agent can never accept its own proposal.
+
+| Method                             | Args                                    | Returns                | Description                                                        |
+| ---------------------------------- | --------------------------------------- | ---------------------- | ------------------------------------------------------------------ |
+| `listProposals(status?)`           | `"pending" \| "approved" \| "rejected"` | `VaultProposal[]`      | Proposals in the queue; expired pending ones are filtered out      |
+| `decideProposal(proposalId, what)` | proposal ID, `"approve" \| "reject"`    | `DecideProposalResult` | Approve → writes the entry; reject → records the rejection         |
+
+`DecideProposalResult` — `{ success, entry?, error? }`. On approval the entry is created through the normal `addEntry` path, so it is atomic and sealed like any other entry, and it carries `source: { via: "proposal", agentId, proposalId }`. If that write fails the error is reported and the proposal **stays pending**, so the user can retry.
+
+#### Bucket Bridge (Addon → Vault)
+
+Two renderer methods back the "Import from Addon" panel (`window.electronAPI.vault.*`). Both run in the main process; the renderer's request is re-validated there and never trusted.
+
+| Method                    | Args                        | Returns              | Description                                                  |
+| ------------------------- | --------------------------- | -------------------- | ------------------------------------------------------------ |
+| `listImportableBuckets()` | —                           | `ImportableBucket[]` | Every declared, currently-readable bucket an addon publishes |
+| `importBucket(request)`   | `ImportRequest` (see below) | `ImportResult`       | One-way, all-or-nothing import into a Vault box              |
+
+`ImportableBucket` — `{ owner, ownerName, bucket, kind, label, itemCount, bytes, updatedAt }`. A bucket whose file is unreadable is listed with `itemCount: 0` rather than hidden: it exists, it is just not importable right now.
+
+`ImportRequest` — `{ owner, bucket, kind, target }` where `target` is exactly one of `{ newBoxName }` (create a box) or `{ boxId }` (append to an existing box). Both or neither is malformed and rejected.
+
+`ImportResult` — `{ success, boxId?, added?, skipped?, error? }`.
+
 ### Agent-Facing API (ToolModule)
 
-These are exposed through the Tool Registry as `vault:list_boxes` and `vault:read_box`. Access control is enforced via `ExecutionContext.agentId`.
+These are exposed through the Tool Registry as `vault:list_boxes`, `vault:read_box` and `vault:propose_entry`. Access control is enforced via `ExecutionContext.agentId`. Only the first two return data; `propose_entry` never writes — it queues a suggestion for the user.
 
 #### `vault:list_boxes`
 
@@ -119,6 +150,117 @@ Reads all entries from a box.
 - **Context required:** `{ agentId: string }`
 - **Returns:** Array of `{ id, label, content, createdAt }` — only if agent has access
 - **Without access:** Returns `{ success: false, error: "Access denied" }`
+
+#### `vault:propose_entry`
+
+Queues a proposed entry for the user to accept or reject. This is the only agent-exposed call that can change what a box eventually contains, and it cannot write: the box is untouched until a user decides.
+
+- **Input:** `{ boxId: string, content: string, label?: string, rationale?: string }`
+- **Context required:** `{ agentId: string }`
+- **Returns:** `{ success: false, error: "Access denied" }` if `canAgentAccessBox` fails; otherwise a confirmation naming the proposal ID and the box
+- **Rejections:** box missing or `unreadable`; duplicate of an existing entry or of the agent's own pending proposal; quota, per-proposal size or total queue size exceeded; previously rejected by the user for the same content
+- **Requires:** existing box — a proposal can never create, delete, rename or re-permission a box
+
+---
+
+## Bucket Bridge (Addon → Vault Import)
+
+One-way import of addon bucket items into Vault boxes, user-initiated from VaultPage ("Import from Addon"). Implemented in `electron/integrations/vault/bucket-bridge.ts` per `docs/vault-bucket-bridge-design.md`. Addons never gain Vault access and agents never gain bucket access — the only data route between the two is this user-triggered import.
+
+### Data Route
+
+Bucket files are read exclusively through `readBucketFileForBridge(owner, bucket, kind)` (`electron/addons/buckets.ts`), which validates the owner/bucket/kind triple against the addon's manifest before any filesystem access. No free path construction ever happens; `kind` always comes from the declaration, and an import whose `kind` does not match the declaration is rejected.
+
+### Entry Identity & Dedup
+
+Imported entries get stable, collision-safe IDs derived from provenance:
+
+```
+bb-<sha256(owner|bucket|itemId)>-<n>
+```
+
+- Hashing the provenance triple removes the delimiter ambiguity a raw concatenation would have.
+- The disambiguator `n` (1, 2, …) keeps duplicate item IDs within one file from colliding; it is deterministic, so re-importing the same file yields the same IDs.
+- Dedup key = owner + bucket + itemId, expressed in the entry ID. Re-import is purely additive: existing entries are skipped (reported as `skipped`), never rewritten — a user-edited imported entry survives re-import because its ID is stable.
+
+Each entry carries a `source` provenance object: `{ via: "bridge", owner, bucket, kind, itemId }`.
+
+### Size Limits (enforced before any write)
+
+| Limit               | Value  | Behaviour                              |
+| ------------------- | ------ | -------------------------------------- |
+| Per-item serialised | 256 KB | Whole import rejected (`RangeError`)   |
+| Per content file    | 10 MB  | Whole import rejected (`RangeError`)   |
+
+Items are measured as the pretty-printed `VaultEntry` representation the write will actually persist (including provenance metadata), not the compact bucket item — keeping "fails before any write" airtight at the boundary. Items that cannot be serialised to JSON, have an invalid `id`, or an unparseable `writtenAt` also abort the import in the read/validate phase.
+
+### Phases (All-or-Nothing)
+
+```
+A — read + validate      no writes; any failure aborts with nothing changed
+B — resolve target       create box (newBoxName) or resolve existing boxId
+C — write entries        via saveBoxContent (sealEntries → writeFileAtomic)
+```
+
+- Phase C writes through the existing `saveBoxContent` path, so imported boxes are encrypted from the first write and a failed write leaves the old file intact (atomic replace).
+- Phase-C failure on a **new** box removes the box again (best-effort rollback via `deleteBox`, which also removes the orphaned content file).
+- Phase-C failure on an **existing** box needs no rollback — the content file was never touched.
+- A target box whose content is unreadable aborts the import; nothing is ever written over an unreadable box.
+
+---
+
+## Proposal Queue (Agent → User Write Gate)
+
+Agents never write to the Vault. The one route from an agent's head into a box is a **proposal**, which is inert until the user accepts it. Implemented in `electron/integrations/vault/proposals.ts` per `docs/vault-proposal-workflow-design.md`.
+
+### Storage
+
+`userData/vault-proposals.json`, same JSON pattern as `vault.json` and atomically replaced on every write:
+
+```ts
+interface VaultProposal {
+  id: string;              // "prop-<ms>-<rand>"
+  agentId: string;
+  agentName?: string;      // display only
+  boxId: string;           // must already exist
+  label?: string;
+  content: string;         // finished text — never raw structure
+  rationale?: string;      // why the agent proposes it
+  createdAt: string;       // ISO
+  expiresAt: string;       // ISO — createdAt + 14 days
+  status: "pending" | "approved" | "rejected";
+  decidedAt?: string;      // ISO
+}
+```
+
+Stored as `{ schemaVersion: 1, proposals: VaultProposal[] }`. Unknown fields and records that fail the schema are **dropped on read** — same principle as addon grants: a half-read record must never be the reason something gets written.
+
+### Limits (all enforced before any write)
+
+| Limit                  | Value  | Behaviour                                                                 |
+| ---------------------- | ------ | ------------------------------------------------------------------------- |
+| Pending per agent      | 20     | New proposal refused with a quota error                                   |
+| Per proposal           | 256 KB | New proposal refused with a size error                                    |
+| Total `vault-proposals.json` | 1 MB | New proposal refused: "proposal storage full — resolve existing proposals" |
+| Pending TTL            | 14 days | Expired pending proposals are filtered out and are no longer decidable    |
+| Rejection memory       | 30 days | The host will not propose the same content to the same agent/box again    |
+
+**A full queue is never silently pruned.** The queue rejects new proposals instead: the user decides or deletes what is there, so an agent can never clear its own backlog to make room — and an existing pending proposal is never discarded to admit a new one.
+
+### Phases
+
+```
+A — validate    no writes; box exists and reads as "ok", quota, size, dedup
+B — queue       append as pending (atomic write); agent is told "proposed"
+C — decide      approve → addEntry path (atomic, sealed)   │   reject → rejected + memory
+```
+
+- **Phase A** refuses a proposal aimed at an `unreadable` box — an agent must never act on a box whose contents it cannot see, so the same gate applies as for `read_box`. An identical pending proposal from the same agent returns "already proposed" rather than a duplicate entry.
+- **Phase C** approval reuses the ordinary `addEntry` path in `vault/index.ts`, so the entry is encrypted from the first write and a failed write leaves the box file intact. A failure here keeps the proposal pending.
+
+### Provenance
+
+Accepted entries carry `source: { via: "proposal", agentId, proposalId }`, so a box can always answer where an entry came from. `boxAccess` is never touched by a proposal, and a proposal can never change box metadata.
 
 ---
 
@@ -145,21 +287,25 @@ Chatview.tsx
 
 2. **Agent identity is injected, not self-declared** — The `agentId` comes from `selectedAgent.id` in Chatview, not from the agent's own request. An agent cannot claim to be a different agent.
 
-3. **Read-only for agents** — Agents can only `list_boxes` and `read_box`. They cannot create, modify, or delete boxes or entries. Only the user UI has write access.
+3. **Read-only for agents, propose-only writes** — Agents can `list_boxes`, `read_box` and `propose_entry`. They cannot create, modify, or delete boxes or entries. `propose_entry` writes nothing to the box; it queues a proposal the user must accept in VaultPage before an entry exists. Only the user UI holds write access.
 
-4. **Declarative access** — `boxAccess` is stored on the agent config, not on the box. This means:
+4. **Agents cannot accept their own proposals** — `listProposals` and `decideProposal` are registered on the user-only channel and gated by `isTrustedMainRenderer`, the same gate that protects agent config. No tool, addon or renderer path can approve a proposal on the user's behalf, so the human decision cannot be routed around.
+
+5. **Declarative access** — `boxAccess` is stored on the agent config, not on the box. This means:
    - A box doesn't know which agents can see it (agents know which boxes they can see)
    - Removing a box from `boxAccess[]` instantly revokes that agent's access
    - The VaultPage UI provides toggles for managing this
 
-5. **Content isolation** — Each box stores its content in a separate file. Reading one box's content doesn't load other boxes into memory.
+6. **Content isolation** — Each box stores its content in a separate file. Reading one box's content doesn't load other boxes into memory.
+
+7. **A proposal cannot widen its own permissions** — Proposals target one existing box and carry text only. They cannot create or delete a box, touch `boxAccess[]`, rename anything, or modify box metadata; and a proposal aimed at an `unreadable` box is refused before it is queued.
 
 ### Known Limitations
 
-- **Encryption at rest is not implemented** — Content files are stored as plaintext JSON in every build, and the Vault page says so. An implementation using the OS secure-storage backend (`safeStorage`) was built and withdrawn before release: it could not offer a portable guarantee, because where no backend is available — or on a Linux `basic_text` fallback, which stores its key in the clear — contents stayed plaintext or were merely obfuscated. Tracked in [#110](https://github.com/hypercycle-development/mosaic-companion/issues/110).
+- **Encryption at rest is conditional** — Since [#110](https://github.com/hypercycle-development/mosaic-companion/issues/110), box contents are sealed with the OS keychain (`safeStorage`) on write, and imported boxes are encrypted from the first write. Where the platform cannot encrypt, the write falls back to plaintext on that device — the Vault page states this caveat rather than claiming an unconditional guarantee.
 - **No audit logging** — There's no log of which agent accessed which box and when. Future: add an access log.
 - **No rate limiting** — An agent could call `read_box` in a tight loop. Not currently a concern since tool calls go through the LLM response cycle.
-- **Timestamp-based IDs** — Box and entry IDs use `Date.now()`. Theoretically two entries created in the same millisecond could collide (extremely unlikely in practice).
+- **Timestamp-based IDs (technical debt, deferred)** — Box and entry IDs use `Date.now()` (`box-${now}` in the box index, `entry-${now}` in `electron/integrations/vault/index.ts`). Two entries created in the same millisecond could collide. Vault/buckets code review: recommend `crypto.randomUUID()` (or equivalent collision-safe generation) for new IDs; existing IDs are preserved as-is. The Bucket Bridge avoids this debt with its own namespaced, collision-safe entry IDs (see above).
 
 ---
 
@@ -170,11 +316,13 @@ Chatview.tsx
 The main management interface. Accessed via the Lock icon in the sidebar.
 
 - **Box list** — Cards showing each box with metadata (source type, agent count, entry count)
+- **Import from Addon** — Toggles the Bucket Bridge panel: lists importable addon buckets (item count, size, last updated), then imports into a new box (pre-filled name) or an existing box. Empty buckets show a clear "0 items" before confirm; a name collision surfaces the backend error.
 - **Add box form** — Name, description, source type selector
 - **Inline editing** — Click edit icon on a box to modify name/description
 - **Expandable drawer** — Each box expands to show two tabs:
   - **Content tab** — Lists entries, add new entries form, delete on hover
   - **Agent Access tab** — Toggle switches for each configured agent
+- **Proposals panel** — Pending agent proposals with agent name, target box, rationale and full proposed text; approve or reject per proposal. Approving writes the entry and the panel shows where it landed; rejecting keeps the text out of the box and stops the same agent re-proposing it. Only reachable by the user.
 
 ### Chat Integration (`src/components/Chatview.tsx`)
 
@@ -200,9 +348,29 @@ Core CRUD operations and persistence:
 - `loadBoxContent()` / `saveBoxContent()` — Per-box content file I/O
 - `getBoxContent()`, `addEntry()`, `updateEntry()`, `deleteEntry()` — Entry CRUD
 
+### `electron/integrations/vault/proposals.ts`
+
+The agent → user write gate (see the Proposal Queue section above):
+
+- `VaultProposal` — proposal record type, exported alongside the store functions
+- `loadProposals()` / `saveProposals()` — Read/write `vault-proposals.json`; malformed records are dropped on read
+- `listProposals(status?)` — Queue contents, with expired pending proposals filtered out
+- `createProposal(input)` — Validates the box (exists, readable via `canAgentAccessBox`), applies quota/size/dedup/rejection-memory checks, then queues as pending
+- `decideProposal(id, decision)` — Approve writes through `addEntry()`; reject records the decision and the rejection memory
+- `pendingCountForAgent(agentId)` — Backs the 20-pending quota
+
+### `electron/integrations/vault/bucket-bridge.ts`
+
+One-way addon bucket → Vault import (see the Bucket Bridge section above):
+
+- `listImportableBuckets()` — Declared, currently-readable buckets across all addons, for the VaultPage picker
+- `importBucketToVault(req)` — Re-validates the renderer's request, then runs the all-or-nothing A/B/C import phases
+- `importedEntryId()` — Provenance-hash entry IDs (`bb-<sha256>-<n>`)
+- `validateItems()` — Pre-write structural and size validation (256 KB/item, 10 MB/file)
+
 ### `electron/integrations/tools/modules/vault-tools.ts`
 
-Read-only ToolModule for AI agents. Implements `list_boxes` and `read_box` with access enforcement via `ExecutionContext`.
+Read-only-by-default ToolModule for AI agents. Implements `list_boxes` and `read_box` (return data) and `propose_entry` (queues a proposal, writes nothing) with access enforcement via `ExecutionContext`.
 
 ### `electron/integrations/tools/types.ts`
 
@@ -219,4 +387,15 @@ Defines `ExecutionContext` (`{ agentId?: string }`) — threaded through the ent
 | Entry content cannot be empty               | `addEntry()` in `vault/index.ts`                |
 | Agent must have access to read a box        | `readBox()` in `vault-tools.ts`                 |
 | Agent context is required for tool calls    | `listBoxes()` / `readBox()` in `vault-tools.ts` |
+| Proposal target box must exist and be readable | `createProposal()` in `vault/proposals.ts`   |
+| Proposal content cannot be empty; ≤ 256 KB   | `createProposal()` in `vault/proposals.ts`      |
+| Max 20 pending proposals per agent          | `createProposal()` in `vault/proposals.ts`      |
+| Proposal store ≤ 1 MB (refuse, never prune) | `createProposal()` in `vault/proposals.ts`      |
+| Duplicate of existing entry or pending proposal is refused | `createProposal()` in `vault/proposals.ts` |
+| Only the user can decide a proposal         | `decideProposal()` channel in `electron/main.ts` / preload |
 | Deleting a box removes its content file     | `deleteBox()` in `vault/index.ts`               |
+| Import request has exactly one target form  | `validateRequest()` in `vault/bucket-bridge.ts` |
+| Import kind must match the manifest declaration | `importBucketToVault()` in `vault/bucket-bridge.ts` |
+| Bucket item ≤ 256 KB, import ≤ 10 MB per file | `validateItems()` in `vault/bucket-bridge.ts`   |
+| Re-import skips entries whose ID already exists | `importBucketToVault()` in `vault/bucket-bridge.ts` |
+| Unreadable target box aborts the import     | `importBucketToVault()` in `vault/bucket-bridge.ts` |

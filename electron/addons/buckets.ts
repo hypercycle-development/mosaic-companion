@@ -76,6 +76,8 @@ export interface BucketContents {
   bucket: string;
   kind: string;
   label: string;
+  /** ISO timestamp of the bucket file's last write, carried through for the Vault picker. */
+  updatedAt: string;
   items: BucketItem[];
 }
 
@@ -191,6 +193,34 @@ function writeBucketFile(file: BucketFile): void {
   const target = bucketPath(file.owner, file.bucket);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   writeFileAtomic(target, serialise(file));
+}
+
+/**
+ * The Vault Bucket Bridge's only route to bucket data (vault-bucket-bridge
+ * design §10). The bridge is a user-initiated, main-process-only importer, so
+ * unlike `readFor` it needs no grant — but it inherits every other guard:
+ * the path is still built and re-checked here, the file must still describe
+ * its own slot, and `kind` must still match what the publisher's manifest
+ * declares. No free path construction ever leaves this module.
+ */
+export function readBucketFileForBridge(
+  owner: string,
+  bucket: string,
+  kind: string,
+): BucketContents | null {
+  if (!ID_SEGMENT.test(owner) || !ID_SEGMENT.test(bucket)) return null;
+  const spec = ownBucketSpec(owner, bucket);
+  if (!spec || spec.kind !== kind) return null;
+  const file = readBucketFile(owner, bucket, kind);
+  if (!file) return null;
+  return {
+    owner: file.owner,
+    bucket: file.bucket,
+    kind: file.kind,
+    label: spec.label,
+    updatedAt: file.updatedAt,
+    items: file.items,
+  };
 }
 
 /** Total bytes across one publisher's buckets. Only ever called for the
@@ -386,6 +416,7 @@ export function readFor(callerId: string, owner: string, bucket: string): Bucket
     bucket,
     kind: access.kind,
     label: access.label,
+    updatedAt: file?.updatedAt ?? "",
     items: file?.items ?? [],
   };
 }

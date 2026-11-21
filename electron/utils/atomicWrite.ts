@@ -6,11 +6,8 @@
  * the user's data was. That is tolerable for a cache and not for the Vault,
  * where the first open after an upgrade rewrites the user's largest file.
  *
- * `electron/addons/state.ts` does write-then-rename without an fsync. Do not
- * copy that: rename is atomic with respect to *readers*, but without fsyncing
- * the temp file first a power loss can leave the rename durable and the
- * contents not — a zero-length file at the target, which is the exact failure
- * the atomicity is for.
+ * `electron/addons/state.ts` used to write-then-rename without an fsync and
+ * now delegates here (its `saveAddonState` calls this directly).
  *
  * Two honest limits. Node's `fsyncSync` is `fsync(2)`, which on macOS flushes to
  * the drive's cache and not to the platter — closing that window needs
