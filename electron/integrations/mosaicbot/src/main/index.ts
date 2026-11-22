@@ -4,6 +4,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { app, ipcMain } from "electron";
+import type { IpcMainInvokeEvent } from "electron";
 import path from "node:path";
 import { mkdir } from "node:fs/promises";
 
@@ -23,6 +24,31 @@ import {
   type CuratorCandidate,
   type CuratorCaller,
 } from "./memory/inject.js";
+
+// ── Renderer authorization ────────────────────────────────────────────────────
+// Only the app's own top-frame renderer may drive the bot, memory, heartbeat and
+// skill IPC surface. Mirrors integrations/ide/terminal.ts. Until
+// setMosaicBotAuthorization() has run, every guarded handler fails closed.
+
+const FORBIDDEN = "FORBIDDEN: Untrusted renderer";
+let trustedRendererId: number | null = null;
+
+export function setMosaicBotAuthorization(rendererId: number): void {
+  trustedRendererId = rendererId;
+}
+
+function isTrustedRenderer(event: IpcMainInvokeEvent): boolean {
+  return (
+    trustedRendererId !== null &&
+    event.sender.id === trustedRendererId &&
+    event.senderFrame !== null &&
+    event.senderFrame === event.sender.mainFrame
+  );
+}
+
+function deny(): never {
+  throw new Error(FORBIDDEN);
+}
 
 // ── App config ────────────────────────────────────────────────────────────────
 
@@ -226,14 +252,14 @@ export async function initMosaicBot(): Promise<MosaicBotHandle> {
     config: {
       workspaceDir: MEMORY_DIR,
       dbPath: path.join(APP_DIR, "memory", "main.sqlite"),
-      // Uncomment to enable vector search:
-      // embedding: {
-      //   provider: "openai",
-      //   apiKey: process.env.OPENAI_API_KEY!,
-      // },
-      // Or with a local Ollama model:
-      // embedding: { provider: "ollama", model: "nomic-embed-text" },
-      embedding: { provider: "none" }, // FTS-only by default
+      // Vector search via local Ollama embeddings (no external API key).
+      // If Ollama isn't reachable the manager degrades to FTS-only instead of
+      // failing, so memory search keeps working on machines without a model.
+      embedding: {
+        provider: "ollama",
+        model: process.env.MOSAIC_EMBED_MODEL ?? "nomic-embed-text",
+        baseUrl: process.env.OLLAMA_BASE_URL ?? "http://localhost:11434",
+      },
       search: {
         vectorWeight: 0.7,
         textWeight: 0.3,
@@ -316,7 +342,8 @@ export async function initMosaicBot(): Promise<MosaicBotHandle> {
   // 5. IPC handlers
 
   // Renderer sends a user message
-  ipcMain.handle("agent:send", async (_e, text: string) => {
+  ipcMain.handle("agent:send", async (event: IpcMainInvokeEvent, text: string) => {
+    if (!isTrustedRenderer(event)) deny();
     const match = resolveSkillCommand(text, skillSnapshot.commandSpecs);
     if (match) {
       console.log(`[Skill] ${match.spec.skillName}`, match.args);
@@ -330,34 +357,42 @@ export async function initMosaicBot(): Promise<MosaicBotHandle> {
   });
 
   // Memory search — called by renderer or agent pipeline
-  ipcMain.handle("memory:search", async (_e, query: string, opts?: { maxResults?: number }) => {
+  ipcMain.handle("memory:search", async (event: IpcMainInvokeEvent, query: string, opts?: { maxResults?: number }) => {
+    if (!isTrustedRenderer(event)) deny();
     return memory.search(query, opts);
   });
 
   // Memory file read — for agent tool use
-  ipcMain.handle("memory:read", async (_e, relPath: string, from?: number, lines?: number) => {
+  ipcMain.handle("memory:read", async (event: IpcMainInvokeEvent, relPath: string, from?: number, lines?: number) => {
+    if (!isTrustedRenderer(event)) deny();
     return memory.readFile({ relPath, from, lines });
   });
 
   // Force memory re-index
-  ipcMain.handle("memory:sync", async () => {
+  ipcMain.handle("memory:sync", async (event: IpcMainInvokeEvent) => {
+    if (!isTrustedRenderer(event)) deny();
     await memory.sync({ reason: "manual", force: true });
     return memory.status();
   });
 
   // Memory status
-  ipcMain.handle("memory:status", () => memory.status());
+  ipcMain.handle("memory:status", (event: IpcMainInvokeEvent) => {
+    if (!isTrustedRenderer(event)) deny();
+    return memory.status();
+  });
 
   // Trigger heartbeat from renderer
-  ipcMain.handle("heartbeat:trigger", (_e, agentId?: string) => {
+  ipcMain.handle("heartbeat:trigger", (event: IpcMainInvokeEvent, agentId?: string) => {
+    if (!isTrustedRenderer(event)) deny();
     requestHeartbeatNow({ agentId, reason: "action", priority: 3 });
     return { ok: true };
   });
 
   // Skill list for renderer UI
-  ipcMain.handle("skills:list", () =>
-    skillSnapshot.commandSpecs.map((s) => ({ name: s.name, description: s.description })),
-  );
+  ipcMain.handle("skills:list", (event: IpcMainInvokeEvent) => {
+    if (!isTrustedRenderer(event)) deny();
+    return skillSnapshot.commandSpecs.map((s) => ({ name: s.name, description: s.description }));
+  });
 
   return {
     async stop() {

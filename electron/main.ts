@@ -43,6 +43,7 @@ import {
   makeRegistryCuratorCaller,
   setHeartbeatKnowledgeRetriever,
   makeRegistryKnowledgeRetriever,
+  setMosaicBotAuthorization,
 } from "./integrations/mosaicbot/src/main/index";
 import { initChat, setMainWindow as setChatMainWindow, stopChat } from "./integrations/chat/index";
 import { initIDE, cleanupIDE } from "./integrations/ide/index";
@@ -376,6 +377,7 @@ function createWindow(urlToLoad: string | null = null): BrowserWindow {
   registry.setAuthorizationPolicy(win.webContents.id, isAgentAllowedForServer);
   mcpSetAuthorizationPolicy(win.webContents.id, isAgentAllowedForServer);
   setTerminalAuthorization(win.webContents.id);
+  setMosaicBotAuthorization(win.webContents.id);
   mcpSetMainWindow(win);
 
   return win;

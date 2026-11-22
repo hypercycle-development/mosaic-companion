@@ -44,6 +44,7 @@ export default {
         icon: 'assets/icon',
         asar: true,
         asarUnpack: [
+            'node_modules/better-sqlite3/**',
             'node_modules/onnxruntime-node/**',
             'node_modules/sharp/**',
             'node_modules/node-pty/**'

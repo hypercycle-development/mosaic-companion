@@ -47,7 +47,7 @@ import {
   type VectorRow,
   type KeywordRow,
 } from "./scoring.js";
-import { createEmbeddingProvider } from "./embedding.js";
+import { createEmbeddingProvider, NULL_PROVIDER } from "./embedding.js";
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -112,7 +112,56 @@ export class SqliteMemoryManager implements MemorySearchManager {
       // FTS5 not available in this SQLite build
     }
 
-    const provider = await createEmbeddingProvider(cfg.embedding);
+    // Provider construction can fail (e.g. Ollama not running, bad API key).
+    // Degrade to FTS-only instead of taking memory search down entirely.
+    let provider: EmbeddingProvider;
+    try {
+      provider = await createEmbeddingProvider(cfg.embedding);
+    } catch (err) {
+      console.warn(
+        "[Memory] Embedding provider unavailable — falling back to FTS-only:",
+        err instanceof Error ? err.message : err,
+      );
+      provider = NULL_PROVIDER;
+    }
+
+    // Re-embed the corpus when the embedding model changes (e.g. none → ollama).
+    // Hash-based change detection would otherwise skip every unchanged file and
+    // leave chunks embedded with the old model (invisible to vector search).
+    // Only reset when the new provider actually produces vectors, so a provider
+    // that is temporarily unreachable does not wipe existing embeddings.
+    if (provider.dimensions > 0) {
+      const storedModel = (
+        db
+          .prepare("SELECT value FROM meta WHERE key = 'embedding_model'")
+          .get() as { value: string } | undefined
+      )?.value;
+
+      if (storedModel !== provider.model) {
+        console.log(
+          `[Memory] Embedding model changed (${storedModel ?? "unset"} → ${provider.model}) — re-indexing`,
+        );
+        for (const sql of [
+          "DELETE FROM chunks",
+          "DELETE FROM files",
+          "DELETE FROM chunks_fts",
+        ]) {
+          try {
+            db.exec(sql);
+          } catch {
+            /* table may not exist in this SQLite build */
+          }
+        }
+        try {
+          db.exec("DELETE FROM chunks_vec");
+        } catch {
+          /* vec table is optional */
+        }
+        db.prepare(
+          "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+        ).run("embedding_model", provider.model);
+      }
+    }
 
     // Vector table requires extension + known dimensions
     let vecAvailable = false;
@@ -188,7 +237,7 @@ export class SqliteMemoryManager implements MemorySearchManager {
     query: string,
     limit: number,
   ): Promise<VectorRow[]> {
-    if (!this.vecAvailable || this.provider.dimensions === 0) return [];
+    if (this.provider.dimensions === 0) return [];
 
     let queryVecs: number[][];
     try {
@@ -198,6 +247,10 @@ export class SqliteMemoryManager implements MemorySearchManager {
     }
     const queryVec = queryVecs[0];
     if (!queryVec?.length) return [];
+
+    // JS cosine is the primary path when the sqlite-vec extension is not
+    // installed — brute-force over chunks.embedding for the active model.
+    if (!this.vecAvailable) return this.vectorSearchFallback(queryVec, limit);
 
     type Row = {
       id: string;
@@ -639,11 +692,11 @@ export class SqliteMemoryManager implements MemorySearchManager {
   async readFile(
     params: ReadFileParams,
   ): Promise<{ text: string; path: string }> {
-    const rel = normalizePath(params.relPath);
-    if (!isMemoryPath(rel))
-      throw new Error(`Not a valid memory path: "${rel}"`);
+    const { rel, abs } = await resolveMemoryFile(
+      this.cfg.workspaceDir,
+      params.relPath,
+    );
 
-    const abs = path.join(this.cfg.workspaceDir, rel);
     const content = await fs.readFile(abs, "utf-8");
 
     if (params.from === undefined) return { text: content, path: rel };
@@ -765,6 +818,61 @@ function isMemoryPath(rel: string): boolean {
   return (
     rel === "MEMORY.md" || rel === "memory.md" || rel.startsWith("memory/")
   );
+}
+
+function toRelPosix(value: string): string {
+  return value.split(path.sep).join("/");
+}
+
+/**
+ * Resolve a caller-supplied memory path to an absolute path *inside* the
+ * workspace, or throw.
+ *
+ * `isMemoryPath()` alone is not a containment check: `memory/../../etc/passwd`
+ * satisfies it, and the old `path.join(workspaceDir, rel)` escaped the
+ * workspace. This helper enforces, in order:
+ *
+ *   1. the value is a string without NUL bytes,
+ *   2. it normalises to a memory path (MEMORY.md / memory/…),
+ *   3. the *resolved* path stays under the workspace root,
+ *   4. the *real* path (symlinks followed) also stays under the real root.
+ */
+async function resolveMemoryFile(
+  workspaceDir: string,
+  relPath: string,
+): Promise<{ rel: string; abs: string }> {
+  if (typeof relPath !== "string" || relPath.includes("\0")) {
+    throw new Error(`Not a valid memory path: "${String(relPath)}"`);
+  }
+
+  const rel = normalizePath(relPath);
+  if (!isMemoryPath(rel)) throw new Error(`Not a valid memory path: "${rel}"`);
+
+  const root = path.resolve(workspaceDir);
+  const abs = path.resolve(root, rel);
+  const guarded = toRelPosix(path.relative(root, abs));
+  if (
+    !guarded ||
+    guarded.startsWith("..") ||
+    path.isAbsolute(guarded) ||
+    !isMemoryPath(guarded)
+  ) {
+    throw new Error(`Refusing to read outside the memory workspace: "${rel}"`);
+  }
+
+  // Symlinks inside the workspace must not point outside it either.
+  const realRoot = await fs.realpath(root).catch(() => root);
+  const realAbs = await fs.realpath(abs).catch(() => null);
+  if (realAbs) {
+    const realRel = toRelPosix(path.relative(realRoot, realAbs));
+    if (!realRel || realRel.startsWith("..") || path.isAbsolute(realRel)) {
+      throw new Error(
+        `Refusing to read outside the memory workspace: "${rel}"`,
+      );
+    }
+  }
+
+  return { rel: guarded, abs };
 }
 
 function cosineSimilarity(a: number[], b: number[]): number {
