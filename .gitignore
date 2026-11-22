@@ -72,3 +72,8 @@ tests/addons/*/data/
 
 # Dev-corner installs write addonAPI.files storage into the example itself.
 examples/*/data/
+
+# Probe bundles: scripts/build-probe.cjs outputs these next to their .ts source.
+# The sources are committed; the bundles are regenerated on demand.
+scripts/mem-e2e-probe.cjs
+scripts/mem-vector-probe.cjs
