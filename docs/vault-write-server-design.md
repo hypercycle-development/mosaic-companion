@@ -270,3 +270,166 @@ Det viktigste å merke seg: `delete` er ikke lenger en agent-operasjon noe sted 
 ### Revisjon 3 — D12–D14 besluttet og innarbeidet
 
 WP0s tre åpne spørsmål i §9 er besluttet og innarbeidet: **D12** (eget `box-versions.json` per boks, kryptert som Vault-innholdet, atomicitet og gjenoppretting i WP0), **D13** (retention: 20 nyeste snapshots per entry pluss entryens opprinnelige snapshot; ingen tidsbasert prunning; tombstones unntatt) og **D14** (tombstones i samme revisjonslogg som snapshots, uten prunning i v1, med feltene `kind`, global revisjon, `entryId`, `deletedAt`, `lastLabel`, `lastContent`). Endret: §0-tabellen fikk D12–D14; §9 flyttet de tre spørsmålene fra «Fortsatt reelt åpent» til ny «Besluttet i revisjon 3». Ingen andre beslutninger, invariantet, WP-er eller tekniske føringer er endret.
+
+
+### Revisjon 4 — Journal- og recovery-arkitekturen innarbeidet (§11)
+
+Den separat godkjente beslutningsrapporten (J → V → C → P → slett J) er innarbeidet som §11: transaksjonsmodellen, kryptert `box-txn.json` med journal-envelope og crypto-API-krav (dagens `sealEntries`/`openRecord` støtter ikke journalformatet — generalisering er implementeringskrav, ikke eksisterende funksjonalitet), recovery R1–R4 med verifisering før rollback, proposal P1–P4 med `proposalId` (format `prop-<ms>-<rand>` fra eksisterende kode) som primær idempotensnøkkel og symmetrisk kobling til `entry.source`, deleteBox-recovery D1–D9, kanonisk serialisering med logiske SHA-256-digester, `MAX_ENTRY_BYTES` = 256 KB og `MAX_JOURNAL_BYTES` = 1 MB, skriveblokkering ved korrupt journal/versjonslogg, full serialiseringskontrakt med single-instance-forutsetningen (`app.requestSingleInstanceLock()`), og migrering/retention/snapshots/tombstones i samsvar med D12–D14. D1–D14 i §0, WP-rekkefølgen og avhengighetene er uendret; §11 er presisering av hvordan WP0/WP4 gjennomføres.
+
+---
+
+## 11. Revisjon 4 — Journal- og recovery-arkitekturen (godkjent, innarbeidet)
+
+> Denne delen innarbeider den tidligere separat godkjente journal- og recovery-arkitekturen
+> (beslutningsrapporten J → V → C → P → slett J) som en del av det autoritative
+> implementeringsgrunnlaget. D1–D14 i §0 er uendret; alt her er presisering av **hvordan**
+> WP0/WP4 skrivingen gjennomføres, ikke nye retninger.
+
+### 11.1 Transaksjonsmodellen: J → V → C → P → slett J
+
+Hver vellykket mutasjon (create/update via decide, og brukerredigering som skal ha versjon)
+gjennomføres som en femfaset transaksjon over to delte filer:
+
+| Fase | Handling | Fil |
+|---|---|---|
+| **J** (journal) | Append en intent-record med `proposalId`, canonical digest og innhold | `box-txn.json` (kryptert) |
+| **V** (versjon) | Skriv ny snapshot/tombstone i versjonsloggen | `box-versions.json` (kryptert) |
+| **C** (commit) | Skriv ny boksinnholdstilstand (entries + `revision`) | boksfilen |
+| **P** (proposal) | Marker proposal-record som `applied` med commit-referanse | `vault-proposals.json` |
+| **slett J** | Fjern journal-recorden | `box-txn.json` |
+
+- Journalen er **write-ahead-loggen**: alt som skal skrives lander i J før noen annen fil berøres.
+- En crash mellom to faser etterlater en gjenopprettbar tilstand (§11.3). En crash etter «slett J»
+  er en fullført transaksjon.
+- Fase P før slett J: proposal-markeringen skrives **før** journalen tømmes, slik at en crash
+  mellom dem gir idempotent re-run (§11.4), ikke dobbelt-skriving.
+- **Ærlig begrensning (kryptering vs. rollback):** boksfilen og versjonsloggen er kryptert med
+  `boxId`-binding. Ved rollback kan vi verifisere at en kandidat-tilstand *tilhører riktig boks*
+  (envelope kan åpnes), men vi kan ikke billigt sammenligne to krypterte tilstander uten å
+  dekryptere begge. Recovery-verifisering (R2) krever derfor dekryptering av kandidaten —
+  rollback er ikke en blind filkopiering. Dersom nøkkelmateriale er utilgjengelig, nektes
+  rollback og tilstanden rapporteres som `invalid` (samme holdning som §6: aldri fall tilbake
+  til klartekst).
+
+### 11.2 Journal-envelope og crypto-API-krav
+
+- `box-txn.json` bruker samme sealed-envelope-format som boksinnhold og versjonslogg
+  (`CANARY`-prefiks, `boxId`-binding, AAD), men det er et **krav til implementeringen**:
+  dagens `sealEntries`/`openRecord` i `crypto.ts` er skrevet for boksinnhold og støtter
+  **ikke** journalformatet per i dag. WP0 må enten generalisere seal/open til en
+  innholdsagnostisk envelope-API (`sealRecord(boxId, canonicalJson)` /
+  `openRecord(boxId, raw)` med `state: "sealed" | "legacy" | "corrupt"`), eller legge en
+  tynn journal-spesifikk innpakning over samme primitiver. Ingen av delene er implementert.
+- Journal-recorden er én intent om gangen (append, ikke array-merge): `{ seq, proposalId,
+  kind, entryId?, canonicalDigest, payload, createdAt }`.
+- `seq` er monotonisk per boks og gjenbrukes som global revisjon i versjonsloggen (D14).
+
+### 11.3 Recovery R1–R4 (verifisering før rollback)
+
+Ved oppstart av en skriveoperasjon (og ved decide) sjekkes journalen først. Tilstander:
+
+| Regel | Tilstand | Handling |
+|---|---|---|
+| **R1** | Journal tom/ingen record | Ingen recovery; fortsett normalt |
+| **R2** | Record finnes; C ikke utført | **Verifiser før rollback**: dekrypter og valider kandidat-tilstand (riktig `boxId`, kanonisk form, digest stemmer). Kun etter vellykket verifisering rulles tilstanden inn (fullfør C → P → slett J). Verifisering feiler → `invalid`, ingen skriving, journalen beholdes til inspeksjon |
+| **R3** | C utført, P eller slett J mangler | Idempotent fullføring: marker proposal (hvis ikke markert), slett J. **Ikke** skriv boksinnhold på nytt |
+| **R4** | Journal uleselig/korrupt (dekryptering feiler, envelope ødelagt) | **Skriving blokkeres helt** for boksen — samme nektelse som §6 for uleselig boksfil. Ingen automatisk sletting av journalen; den er eneste sporet av hva som var underveis |
+
+Rekkefølgen er bevisst: **verifisering før rollback**. En kryptert fil kan være intakt som
+fil, men feil boks eller feil innhold; blind gjenoppretting ville kunne overskrive nyere,
+gyldig tilstand.
+
+### 11.4 Proposal P1–P4: idempotens og kobling
+
+| Regel | Innhold |
+|---|---|
+| **P1** | `proposalId` er primær idempotensnøkkel for hele transaksjonen. Før J skrives, sjekkes om en record med samme `proposalId` allerede finnes i journalen (ufullstendig forrige run) — da gjenopptas den, ikke dupliseres |
+| **P2** | Proposal-recorden i `vault-proposals.json` bærer `proposalId` i formatet eksisterende kode allerede genererer: `prop-<ms>-<rand>` (se `proposals.ts`). Formatet endres ikke; det som er nytt er at samme id brukes som journal- og commit-nøkkel |
+| **P3** | Ved `applied` skrives commit-referansen inn i proposal-recorden: `appliedAt`, `revision` (ny entry-revisjon) og journal-`seq`. Koblingen proposal → skrevet tilstand blir dermed eksplisitt, ikke utledet |
+| **P4** | `entry.source` (WP6/D9) peker tilbake med `proposalId` + `revision`. Koblingen er dermed symmetrisk og verifiserbar fra begge sider: proposal-record → commit → entry.source → proposal-record |
+
+Idempotenskonsekvens: en og samme godkjenningshendelse kan trygt re-kjøres (crash mellom P og
+slett J) uten at entryen får ny revisjon eller duplikat-versjon — R3 fullfører bare
+bokføringsfasene.
+
+### 11.5 deleteBox-recovery D1–D9 (boks-sletting)
+
+Sletting av en hel boks er en egen transaksjon med egen journal-record i `box-txn.json`
+(`kind: "deleteBox"`). Reglene D1–D9 fra den godkjente recovery-tabellen:
+
+- **D1:** Sletting starter med journal-record før boksfilen berøres (samme J-fase).
+- **D2:** Boksfilen og versjonsloggen arkiveres (omdøpes til `.deleted-<ts>`), ikke hardt
+  slettes, før bekreftelsesfasen.
+- **D3:** Konfigurasjonsoppføringen (`vault.json`) fjernes først etter at filene er arkivert.
+- **D4:** Crash etter arkivering, før konfigurasjonsfjerning → ved neste oppstart R2-analog:
+  verifiser arkivfilene (åpne envelope, riktig `boxId`), fullfør deretter konfigurasjonsfjerning.
+- **D5:** Crash før arkivering → boksen finnes fortsatt intakt; journal-record rulles tilbake
+  (fjernes etter verifisering at boksfilen er uendret og lesbar).
+- **D6:** Verifisering før irreversible steg gjelder også her: aldri slett/arkiver basert på
+  en antakelse om tilstand.
+- **D7:** Arkivfilene beholdes til brukeren bekrefter endelig sletting i UI (soft-delete-
+  periode); ingen automatisk hard sletting i v1.
+- **D8:** En boks med uleselig journal (R4-tilstand) kan ikke slettes av agent-initiert flyt
+  — sletting er uansett kun brukerhandling (D8 i §0); ved sletting av en slik boks kreves
+  eksplisitt brukerbekreftelse på at journalen forkastes.
+- **D9:** Etter fullført sletting etterlates en tombstone-record i en global slettelogg
+  (`boxId`, `deletedAt`, `actor: "user"`) slik at slettingen er sporbar i ettertid.
+
+### 11.6 Canonicalisering v1 og logiske digester
+
+- Alle journal-payloads og versjonsrecords serialiseres **kanonisk**: sorterte nøkler, ingen
+  whitespace, UTF-8, `JSON.stringify` med stabil nøkkelorden (egen `canonicalize()`-funksjon,
+  ikke standard stringify — dennes nøkkelorden følger innsettingsrekkefølge).
+- `canonicalDigest` = SHA-256 over den kanoniske strengen. Digester er **logiske**: de
+  identifiserer innhold, lagres ikke som filnavn og brukes ikke til dedup alene — to records
+  med lik digest kan likevel være distinkte forslag (forskjellig `proposalId`).
+- Digest verifiseres i R2 før rollback og ved lesing av journal-record før C.
+- Versjons- og tombstone-records (D14) bærer samme kanoniske form, slik at
+  `box-versions.json` og `box-txn.json` deler én serialiseringskontrakt.
+
+### 11.7 Størrelsesgrenser
+
+| Grense | Verdi | Håndheving |
+|---|---|---|
+| `MAX_ENTRY_BYTES` | **256 KB** (kanonisk JSON av entry-innhold) | Avvises i `parseIntent`/validering før J — forslaget får `invalid`, aldri kø |
+| `MAX_JOURNAL_BYTES` | **1 MB** (total `box-txn.json`) | Sjekkes før append; overskrides → skriving nektes med tydelig grunn, ingen kasting av eldste records (jf. §6-køprinsippet) |
+
+### 11.8 Skriveblokkering ved korrupt tilstand
+
+Samme holdning som §6, nå utvidet til alle delte filer: hvis **boksfilen**, **versjonsloggen**
+eller **journalen** er uleselig/korrupt (dekrypterings- eller parsefeil), nektes all skriving
+til boksen — ingen delvis fallback, ingen stille reparasjon, ingen klartekst-fallback. Lesing
+kan rapportere `corrupt` (som `BoxContentResult` allerede gjør for boksfilen); skriving
+returnerer `invalid` med grunn som peker på hvilken fil som blokkerer.
+
+### 11.9 Serialiseringskontrakt og single-instance-forutsetningen
+
+- De delte filene (`vault.json`, boksfil, `box-versions.json`, `box-txn.json`,
+  `vault-proposals.json`) skrives utelukkende fra **main-prosessen**, via
+  `writeFileAtomic` (write-temp-then-rename med fsync — eksisterende primitiv).
+- **Single-instance-forutsetningen:** Electron-appen kjører med
+  `app.requestSingleInstanceLock()` (`main.ts`), og WP-designet forutsetter at det finnes
+  nøyaktig én skriveprosess. Alle mutasjoner av delte filer skjer derfor uten låsing i v1;
+  denne forutsetningen dokumenteres eksplisitt som en forutsetning, ikke en garanti som
+  håndheves i filformatet. Dersom multi-instance noen gang åpnes
+  (`MOSAIC_ALLOW_MULTI_INSTANCE`), må en fil-lås eller serialisering innføres **før** —
+  journalmodellen gir ikke i seg selv beskyttelse mot to samtidige skrivere.
+- Renderer og agenter får aldri direkte filtilgang; alt går via IPC-laget og
+  propose-only-flaten (D1–D5 uendret).
+
+### 11.10 Migrering, retention, snapshots og tombstones
+
+Uendret fra revisjon 3, nå med journal-arkitekturen som rammeverk:
+
+- **Migrering:** eksisterende boksfil (legacy, ukryptert eller kryptert) leses uendret;
+  `revision: 1` tildeles ved første mutasjon. Ingen journal eller versjonslogg opprettes
+  før første skriving. Journalformatet er nytt fra v1 — det finnes ingen legacy-journal å
+  migrere.
+- **Retention (D13):** 20 nyeste snapshots per entry + entryens opprinnelige snapshot;
+  ingen tidsbasert prunning; tombstones unntatt.
+- **Tombstones (D14):** i samme `box-versions.json`, uten prunning i v1, med feltene
+  `kind: "tombstone"`, global revisjon (= journal-`seq`), `entryId`, `deletedAt`,
+  `lastLabel`, `lastContent`.
+- **Atomicitet:** entry-mutasjon og versjonsskriving skjer innenfor én og samme
+  transaksjon (§11.1) — revisjon 3-kravet «samme atomiske operasjon» er dermed realisert
+  som J→V→C, ikke som to uavhengige filskriv.
