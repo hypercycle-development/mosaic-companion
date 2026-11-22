@@ -1,37 +1,59 @@
-// Ad-hoc: run the full test suite and report a compact summary + tail.
-// Usage: node scripts/test-summary.cjs
-const { spawnSync } = require('child_process')
-const fs = require('fs')
+#!/usr/bin/env node
+// READER - summarises a test run from its already produced JSON reporter output.
+// It runs no tests itself. To execute the test chain and get a summary of that
+// run, use scripts/test-suite-summary.cjs instead; that one runs the suites,
+// this one only reads and validates a report someone else produced.
+//
+// Usage: node scripts/test-summary.cjs [results.json]   (default: test-results.json)
+//
+// The file must be produced by a JSON-capable reporter, e.g.
+//   npx playwright test --reporter=json > test-results.json
+//   node --test --test-reporter=json > test-results.json
+//
+// Both shapes are understood:
+//   Playwright / Jest: { numTotalTests, numPassedTests, numFailedTests }
+//   node --test:       { stats: { tests, passes, fails } }
+//
+// Exits 1 when a test failed, when the file is missing or unparseable, and when
+// the run contains no tests at all: an empty results file must never look green.
 
-const r = spawnSync('npm run test', {
-  shell: true,
-  encoding: 'utf8',
-  maxBuffer: 256 * 1024 * 1024,
-})
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
-const all = (r.stdout || '') + (r.stderr || '')
-fs.writeFileSync('/tmp/mosaic-test-full.log', all)
+const inPath = process.argv[2] || 'test-results.json';
 
-const lines = all.split('\n')
-const passLines = lines.filter((l) => /^\s*\d+ passed/.test(l))
-const failLines = lines.filter(
-  (l) => /^\s*(not ok|fail|FAIL)/.test(l) || /AssertionError|Error:/.test(l),
-)
-const tail = lines.slice(-25)
+if (!fs.existsSync(inPath)) {
+  console.error(`Missing ${inPath}`);
+  console.error(`Produce it first, e.g. \`node --test --test-reporter=json > ${inPath}\``);
+  process.exit(1);
+}
 
-console.log(
-  JSON.stringify(
-    {
-      exitCode: r.status,
-      signal: r.signal,
-      bytes: all.length,
-      passedPerSuite: passLines,
-      totalPassed: passLines.reduce((n, l) => n + parseInt(l, 10), 0),
-      failCount: failLines.length,
-      failLines: failLines.slice(0, 15),
-      tail,
-    },
-    null,
-    1,
-  ),
-)
+const raw = fs.readFileSync(inPath, 'utf8');
+fs.writeFileSync(path.join(os.tmpdir(), 'mosaic-test-full.log'), raw);
+
+let data;
+try {
+  data = JSON.parse(raw);
+} catch (err) {
+  console.error(`Invalid JSON in ${inPath}: ${err.message}`);
+  process.exit(1);
+}
+
+// `??` rather than `||` so an explicit 0 in one shape is not silently replaced
+// by a fallback from the other.
+const stats = (data && data.stats) || {};
+const numTotal = data.numTotalTests ?? stats.tests ?? 0;
+const numPassed = data.numPassedTests ?? stats.passes ?? 0;
+const numFailed = data.numFailedTests ?? stats.fails ?? 0;
+
+const ok = numFailed === 0 && numTotal > 0;
+
+console.log(JSON.stringify({ total: numTotal, passed: numPassed, failed: numFailed, ok }, null, 2));
+
+if (numTotal === 0) {
+  console.error(`No tests found in ${inPath} - treating an empty run as a failure.`);
+}
+
+// Derived from `ok` so the printed verdict and the exit code cannot disagree.
+process.exitCode = ok ? 0 : 1;

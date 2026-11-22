@@ -3,6 +3,9 @@ import os from "os";
 import path from "path";
 import { SqliteMemoryManager } from "../electron/integrations/mosaicbot/src/main/memory/sqlite-backend.js";
 
+// Note: this path is macOS-specific (Application Support). The probe is a
+// developer tool for this platform; running it on Linux/Windows would need a
+// different location for the live memory database.
 const LIVE = path.join(os.homedir(), "Library/Application Support/mosaic-companion/mosaicbot/memory/main.sqlite");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mem-probe-"));
 const dbPath = path.join(scratch, "main.sqlite");
