@@ -1,53 +1,111 @@
-# Vault WP0 — Implementation Plan
+# Vault WP0 — Write Layer Foundations (Implementation Plan)
 
-Work package 0: foundations for the vault write-server (design baseline v3, journal architecture rev 4).
+Work package 0: foundations for the vault write layer (design baseline v3, journal architecture rev 4).
+Terminology: there is no "write-server" in the network sense — the write path is the
+main process's IPC-mediated, sanctioned write entry (see fase 2 of the roadmap and §11.9).
 Branch: `feat/context-economy`.
+
+> **Revised 2026-11-22.** This plan originally described an HTTP listener with port
+> discovery and network-based integration tests. That framing contradicts the approved
+> design rev 4, §11.9: all shared-file writes happen **in the main process** via
+> `writeFileAtomic`; renderer and agents never touch files directly — everything goes
+> through the IPC layer and the approved propose-only surface. There is no network
+> service, no port file, no loopback listener. The plan below has been corrected.
 
 ## Status
 
 | Step | Description | Status |
 |------|-------------|--------|
 | 1 | Canonical identity module + tests + summarized test runner | ✅ Done (`62c040e`) |
-| 2 | Write-server skeleton (HTTP listener, port discovery, health endpoint) | ⬜ Not started |
-| 3 | Journal append path with atomic write + fsync | ⬜ Not started |
-| 4 | Canonical identity wired into write path (dedupe + idempotency) | ⬜ Not started |
-| 5 | Integration tests against running server | ⬜ Not started |
-| 6 | Docs + journal architecture alignment (rev 4) | ⬜ Not started |
+| 2 | Record envelope (generic seal/open, strict no-plaintext-fallback) | ✅ Done (`06dd1d5`) |
+| 3 | Journal module and journal format | ⬜ Not started |
+| 4 | Version store, snapshots and tombstones | ⬜ Not started |
+| 5 | Wire J→V→C→P→delete-J into the approved write flow | ⬜ Not started |
+| 6 | Crash, recovery and integration tests | ⬜ Not started |
+| 7 | Docs alignment and preparation for the next work packages | ⬜ Not started |
 
 ## Step details
 
-### Step 1 — Canonical identity (done)
-- `electron/integrations/vault/canonical.ts`: canonical identity computation (88 lines).
-- `tests/vault/canonical.test.ts`: 160 lines of tests covering canonical form, edge cases.
-- `tests/run-all-summarized.cjs`: summarized test runner (52 lines) so full-suite output stays compact.
-- `package.json`: test script wired to summarized runner.
+### Step 1 — Canonical identity (done, unchanged)
+- `electron/integrations/vault/canonical.ts`: canonical serialization and logical digests (§11.6).
+- `tests/vault/canonical.test.ts`: byte-contract tests (canonical form, edge cases).
+- `tests/run-all-summarized.cjs`: summarized test runner keeping full-suite output compact.
+- `package.json`: test scripts wired to the summarized runner.
 
-### Step 2 — Write-server skeleton
-- HTTP listener bound to loopback only, ephemeral port by default.
-- Port discovery file written under the app data dir, removed on shutdown.
-- `GET /health` returns `{ ok: true, pid, version }`.
-- No write endpoints yet — skeleton only.
-- Acceptance: server starts/stops cleanly; health endpoint answers; port file lifecycle correct.
+### Step 2 — Record envelope (done, unchanged)
+- `electron/integrations/vault/record-envelope.ts`: generic sealed envelope for
+  machine-authored records (§11.2) — same CANARY/boxId-binding envelope contract as
+  `crypto.ts`, but content-agnostic and **strict**: no plaintext fallback, ever.
+- `tests/vault/record-envelope.test.ts`: seal/open round-trips, cross-box substitution
+  refused, obfuscated backend refuses to seal, corrupt/truncated blobs are `unreadable`.
 
-### Step 3 — Journal append path
-- Single append endpoint writing to the journal file (rev 4 layout).
-- Atomic write strategy: append with fsync before ack.
-- Acceptance: kill -9 mid-write never leaves a torn entry; entries replay cleanly.
+### Step 3 — Journal module and journal format
+- New module (e.g. `electron/integrations/vault/journal.ts`) owning the journal
+  record format and the J phase: append to `box-txn.json` (sealed with the record
+  envelope, `boxId`-bound, canonical payload + digest per §11.6).
+- Journal is the write-ahead log: everything to be written lands in J before any other
+  file is touched (§11.1). Pure module first — no wiring into decide yet.
+- **Single ongoing transaction per box:** the journal model permits at most one
+  in-flight transaction per box at any time, per design rev. 4. A second J append for
+  the same box while a transaction is open is an error, not a queue.
+- **Field schema is normative by reference:** the journal record's exact field schema
+  follows §11.3, and canonical payload + digest follow §11.6. This plan introduces no
+  alternative schema; any deviation found during implementation is a design question,
+  not an implementation choice.
+- Acceptance: journal round-trips; digest verification (R2 read-back) works; a record
+  for a foreign boxId is rejected; a second concurrent transaction for the same box is
+  rejected; sealed format, no plaintext.
 
-### Step 4 — Canonical identity in write path
-- Every write carries canonical identity; duplicate writes are idempotent (same identity → same result, no duplicate journal entry).
-- Acceptance: replaying the same write twice yields one entry; tests cover the dedupe.
+### Step 4 — Version store, snapshots and tombstones
+- New module owning `box-versions.json` (D12): sealed with the same envelope mechanism
+  and `boxId` binding as box content.
+- Snapshots with retention D13 (20 newest per entry + the entry's original snapshot; no
+  time-based pruning) and tombstones D14 (same file, no pruning in v1, fields per §11.10).
+- **Open clarification (resolve during Step 4):** when D13 retention is enforced —
+  eagerly on each write or lazily on read — is not fixed by the design; lock the
+  trigger model before implementing pruning.
+- Acceptance: snapshot append/retention enforced; tombstones recorded; digest checks.
 
-### Step 5 — Integration tests
-- Start server on ephemeral port, run write scenarios, assert journal contents.
-- Use `tests/run-all-summarized.cjs` so CI output stays readable.
-- Acceptance: full suite green via summarized runner.
+### Step 5 — Wire J→V→C→P→delete-J into the approved write flow
+- The five-phase transaction over the two shared files (§11.1): J (append journal) →
+  V (write version record) → C (apply to box file via existing mutators) →
+  P (mark proposal `applied` with commit reference) → delete J.
+- Recovery R1–R4 checked at write start (and at decide) before any rollback (§11.3).
+- Write blocking on corrupt state: unreadable box file, version log or journal refuses
+  all writes to that box — no partial fallback, no silent repair (§11.8).
+- All writes from the main process via `writeFileAtomic`; the decide path in
+  `proposals.ts` is the only integration point in this step.
+- **Open clarification (resolve during Step 5):** the exact content of P's commit
+  reference (journal digest, version-record id, or both) is not enumerated by the
+  design; pin it before wiring the decide path.
+- Acceptance: a decide that succeeds end-to-end leaves journal empty, version record
+  present, box updated, proposal `applied`; a crash between any two phases leaves a
+  recoverable state per R1–R4.
 
-### Step 6 — Docs alignment
+### Step 6 — Crash, recovery and integration tests
+- Tests for each crash window between phases (J written, V not; V written, C not; etc.),
+  recovery outcomes R1–R4, read-back digest verification, and the corrupt-state write
+  block (§11.8).
+- Run through `tests/run-all-summarized.cjs` so CI output stays readable.
+- **Open clarification (resolve during Step 6):** the kill -9 acceptance criterion is
+  inherited from the earlier plan draft; true kill -9 of the main process under test is
+  impractical. Expect simulated crash windows (truncated/half-written files) as the
+  testable strategy; confirm the substitution before writing the suite.
+- Acceptance: full suite green via the summarized runner; kill -9 mid-write never leaves
+  a torn or silently lost entry.
+
+### Step 7 — Docs alignment and preparation for the next work packages
 - Update vault docs to match implemented behavior (baseline v3 + rev 4 journal).
+- Update the WP-status table here; prepare the handoff to WP1.
 - Acceptance: docs reviewed against code; no contradictions.
 
 ## Conventions
 - Commits: conventional commits, scope `vault` for vault work.
 - Tests live under `tests/vault/`.
-- No network exposure: loopback only, always.
+- No network exposure: there is **no server, no listener, no port** — all writes are
+  main-process file operations via `writeFileAtomic` (§11.9).
+- Single-instance assumption per §11.9: the app runs under
+  `app.requestSingleInstanceLock()`; mutations of shared files happen without file
+  locking in v1. If multi-instance is ever enabled (`MOSAIC_ALLOW_MULTI_INSTANCE`),
+  a file lock or serialization must be introduced **before** — the journal model does
+  not by itself protect against two concurrent writers.
