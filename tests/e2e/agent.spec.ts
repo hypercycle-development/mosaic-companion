@@ -14,7 +14,12 @@ test("add agent and test Gemini connection", async () => {
   const electronApp = await electron.launch({
     executablePath: electronPath,
     args: ["."],
-    env: { ...process.env, GEMINI_API_KEY: GEMINI_KEY },
+    env: {
+      ...process.env,
+      GEMINI_API_KEY: GEMINI_KEY,
+      MOSAIC_ALLOW_MULTI_INSTANCE: "1",
+      MOSAIC_USER_DATA_DIR: `/tmp/mosaic-e2e-${Date.now()}`,
+    } as any,
   });
 
   const page = await electronApp.firstWindow();

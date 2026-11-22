@@ -134,6 +134,13 @@ test("mcp http plugin add and connect flow", async () => {
   const electronApp = await electron.launch({
     executablePath: electronPath,
     args: ["."],
+    // Isolated scratch profile + multi-instance allowed: never fights the installed
+    // app for the single-instance lock, never touches real user data.
+    env: {
+      ...process.env,
+      MOSAIC_ALLOW_MULTI_INSTANCE: "1",
+      MOSAIC_USER_DATA_DIR: `/tmp/mosaic-e2e-${Date.now()}`,
+    } as any,
   });
 
   let page: Awaited<ReturnType<typeof electronApp.firstWindow>> | null = null;

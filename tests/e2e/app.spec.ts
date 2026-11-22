@@ -7,6 +7,13 @@ test("should render the main window", async () => {
   const electronApp = await electron.launch({
     executablePath: electronPath,
     args: ["."],
+    // Isolated scratch profile + multi-instance allowed: never fights the installed
+    // app for the single-instance lock, never touches real user data.
+    env: {
+      ...process.env,
+      MOSAIC_ALLOW_MULTI_INSTANCE: "1",
+      MOSAIC_USER_DATA_DIR: `/tmp/mosaic-e2e-${Date.now()}`,
+    } as any,
   });
 
   const window = await electronApp.firstWindow();
