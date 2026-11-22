@@ -18,8 +18,8 @@ Branch: `feat/context-economy`.
 |------|-------------|--------|
 | 1 | Canonical identity module + tests + summarized test runner | ✅ Done (`62c040e`) |
 | 2 | Record envelope (generic seal/open, strict no-plaintext-fallback) | ✅ Done (`06dd1d5`) |
-| 3 | Journal module and journal format | ⬜ Not started |
-| 4 | Version store, snapshots and tombstones | ⬜ Not started |
+| 3 | Journal module and journal format | ✅ Done (`4709771`) |
+| 4 | Version store, snapshots and tombstones | ⬜ Not started (open: D13 retention trigger) |
 | 5 | Wire J→V→C→P→delete-J into the approved write flow | ⬜ Not started |
 | 6 | Crash, recovery and integration tests | ⬜ Not started |
 | 7 | Docs alignment and preparation for the next work packages | ⬜ Not started |
@@ -39,8 +39,14 @@ Branch: `feat/context-economy`.
 - `tests/vault/record-envelope.test.ts`: seal/open round-trips, cross-box substitution
   refused, obfuscated backend refuses to seal, corrupt/truncated blobs are `unreadable`.
 
-### Step 3 — Journal module and journal format
-- New module (e.g. `electron/integrations/vault/journal.ts`) owning the journal
+### Step 3 — Journal module and journal format (done)
+- Landed in `4709771`: `electron/integrations/vault/journal.ts` and a 588-line
+  `tests/vault/journal.test.ts` covering empty state, round-trip, digest mismatch,
+  foreign boxId, plaintext rejection, corrupt/unreadable journals, over-budget
+  append, duplicate proposalId and a concurrent transaction.
+- Append stays pure I/O: J phase only. Recovery rollback R2/R3, the version store
+  and the propose/decide wiring follow in steps 4–6.
+- Module owning the journal
   record format and the J phase: append to `box-txn.json` (sealed with the record
   envelope, `boxId`-bound, canonical payload + digest per §11.6).
 - Journal is the write-ahead log: everything to be written lands in J before any other
