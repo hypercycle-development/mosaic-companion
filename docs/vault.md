@@ -98,10 +98,12 @@ These are called from the renderer process via `window.electronAPI.vault.*`. No 
 
 | Method                                 | Args                                     | Returns                       | Description              |
 | -------------------------------------- | ---------------------------------------- | ----------------------------- | ------------------------ |
-| `getBoxContent(boxId)`                 | box ID                                   | `VaultEntry[]`                | Get all entries in a box |
+| `getBoxContent(boxId)`                 | box ID                                   | `BoxContentResult`            | Load a box: its entries, or why it is unreadable |
 | `addEntry(boxId, input)`               | box ID, `{ content, label? }`            | `{ success, entry?, error? }` | Add an entry             |
 | `updateEntry(boxId, entryId, updates)` | box ID, entry ID, `{ content?, label? }` | `{ success, entry?, error? }` | Update an entry          |
 | `deleteEntry(boxId, entryId)`          | box ID, entry ID                         | `{ success, error? }`         | Delete an entry          |
+
+`BoxContentResult` — `{ state: "ok", entries: VaultEntryWithSource[] } | { state: "unreadable", reason: string }`. An unreadable box is never collapsed into an empty one: "no entries" and "could not be read" are different facts, and callers must be able to tell them apart.
 
 #### Proposal Queue (Agent → User)
 
@@ -140,7 +142,7 @@ Lists boxes the calling agent has access to.
 - **Input:** `{}` (no args)
 - **Context required:** `{ agentId: string }`
 - **Returns:** Array of `{ id, name, description, sourceType }` — only boxes in the agent's `boxAccess[]`
-- **Without context:** Returns `{ success: false, error: "No agent context" }`
+- **Without context:** Returns `{ success: false, error: "No agent context — access denied" }`
 
 #### `vault:read_box`
 
@@ -149,7 +151,7 @@ Reads all entries from a box.
 - **Input:** `{ boxId: string }`
 - **Context required:** `{ agentId: string }`
 - **Returns:** Array of `{ id, label, content, createdAt }` — only if agent has access
-- **Without access:** Returns `{ success: false, error: "Access denied" }`
+- **Without access:** Returns `{ success: false, error: "Access denied — you do not have access to this box" }`. A box that cannot be read returns `{ success: false, error: "This box could not be read (<reason>). Its contents are not available." }` — it is never reported as empty.
 
 #### `vault:propose_entry`
 
@@ -184,6 +186,15 @@ bb-<sha256(owner|bucket|itemId)>-<n>
 - Dedup key = owner + bucket + itemId, expressed in the entry ID. Re-import is purely additive: existing entries are skipped (reported as `skipped`), never rewritten — a user-edited imported entry survives re-import because its ID is stable.
 
 Each entry carries a `source` provenance object: `{ via: "bridge", owner, bucket, kind, itemId }`.
+
+### Provenance & Legacy Entries
+
+`source` is optional and additive. Entries that predate the bridge — and entries typed by hand in the VaultPage editor — carry no `source` field at all. The vault never writes `{ via: "manual" }`, even though the type declares that variant.
+
+- **No retroactive backfill.** Existing entries are never assigned a `source` after the fact. A missing `source` means "provenance unknown" — it does not mean "imported", and it does not mean "manual".
+- **Recognition is by discriminator.** `source?.via === "bridge"` is the only reliable test for an imported entry; `source?.via === "proposal"` for one accepted from an agent. Origin must never be inferred from content, labels or timing.
+- **Re-import does not repair provenance.** It matches on the stable `bb-…` ID (which encodes owner + bucket + itemId) and skips existing entries. It never rewrites an entry, and never adds `source` to an entry that lacks one.
+- **Readers must tolerate absence.** Any UI or query that filters on provenance has to treat `source === undefined` as its own case rather than defaulting it to a known origin.
 
 ### Size Limits (enforced before any write)
 
@@ -336,7 +347,7 @@ The main management interface. Accessed via the Lock icon in the sidebar.
 
 ### `electron/integrations/vault/types.ts`
 
-Type definitions: `BoxSourceType`, `VaultBox`, `VaultConfig`, `VaultEntry`, `BoxContent`.
+Type definitions: `BoxSourceType`, `VaultBox`, `VaultConfig`, `VaultEntry`, `VaultEntryWithSource`, `VaultEntrySource`, `BoxContent`, `BoxContentResult`.
 
 ### `electron/integrations/vault/index.ts`
 
@@ -353,11 +364,13 @@ Core CRUD operations and persistence:
 The agent → user write gate (see the Proposal Queue section above):
 
 - `VaultProposal` — proposal record type, exported alongside the store functions
-- `loadProposals()` / `saveProposals()` — Read/write `vault-proposals.json`; malformed records are dropped on read
-- `listProposals(status?)` — Queue contents, with expired pending proposals filtered out
-- `createProposal(input)` — Validates the box (exists, readable via `canAgentAccessBox`), applies quota/size/dedup/rejection-memory checks, then queues as pending
+- `loadProposals()` / `saveProposals()` — Module-internal, not exported: read/write `vault-proposals.json`; malformed records are dropped on read
+- `proposalsError()` — Non-null when the store could not be read; `proposeEntry()` refuses new proposals until it recovers
+- `listProposals()` — Full queue, with expired pending proposals filtered out
+- `listPendingProposals(agentId?)` — Pending only; the agent-facing view, optionally narrowed to one agent
+- `proposeEntry(input)` — Validates the box (exists, readable), applies size/quota/dedup/rejection-memory checks, then queues as pending; returns `status: "already-proposed"` for an identical pending item from the same agent
 - `decideProposal(id, decision)` — Approve writes through `addEntry()`; reject records the decision and the rejection memory
-- `pendingCountForAgent(agentId)` — Backs the 20-pending quota
+- `attachProposalSource(boxId, entryId, proposalId, agentId)` — Stamps `source.via = "proposal"` provenance on the entry an approval wrote
 
 ### `electron/integrations/vault/bucket-bridge.ts`
 
@@ -387,11 +400,11 @@ Defines `ExecutionContext` (`{ agentId?: string }`) — threaded through the ent
 | Entry content cannot be empty               | `addEntry()` in `vault/index.ts`                |
 | Agent must have access to read a box        | `readBox()` in `vault-tools.ts`                 |
 | Agent context is required for tool calls    | `listBoxes()` / `readBox()` in `vault-tools.ts` |
-| Proposal target box must exist and be readable | `createProposal()` in `vault/proposals.ts`   |
-| Proposal content cannot be empty; ≤ 256 KB   | `createProposal()` in `vault/proposals.ts`      |
-| Max 20 pending proposals per agent          | `createProposal()` in `vault/proposals.ts`      |
-| Proposal store ≤ 1 MB (refuse, never prune) | `createProposal()` in `vault/proposals.ts`      |
-| Duplicate of existing entry or pending proposal is refused | `createProposal()` in `vault/proposals.ts` |
+| Proposal target box must exist and be readable | `proposeEntry()` in `vault/proposals.ts`   |
+| Proposal content cannot be empty; ≤ 256 KB   | `proposeEntry()` in `vault/proposals.ts`      |
+| Max 20 pending proposals per agent          | `proposeEntry()` in `vault/proposals.ts`      |
+| Proposal store ≤ 1 MB (refuse, never prune) | `proposeEntry()` in `vault/proposals.ts`      |
+| Duplicate of existing entry or pending proposal is refused | `proposeEntry()` in `vault/proposals.ts` |
 | Only the user can decide a proposal         | `decideProposal()` channel in `electron/main.ts` / preload |
 | Deleting a box removes its content file     | `deleteBox()` in `vault/index.ts`               |
 | Import request has exactly one target form  | `validateRequest()` in `vault/bucket-bridge.ts` |

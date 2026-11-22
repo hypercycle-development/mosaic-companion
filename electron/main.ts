@@ -245,6 +245,20 @@ function isTrustedMainRenderer(event: IpcMainInvokeEvent | IpcMainEvent): boolea
     event.senderFrame === win.webContents.mainFrame;
 }
 
+/**
+ * §9 IPC trust boundary enforcement for Vault channels.
+ *
+ * Throws unless the call originates from the main window's main frame, so
+ * addons, webviews and sub-frames cannot read or mutate Vault state. Kept as a
+ * single helper (rather than inlining `isTrustedMainRenderer`) so the invariant
+ * is identical in every Vault handler and can be asserted statically — see
+ * tests/vault/ipc-guard.test.ts, which fails if any registered `vault:` channel
+ * is added without this guard.
+ */
+function requireTrustedMain(event: IpcMainInvokeEvent | IpcMainEvent): void {
+  if (!isTrustedMainRenderer(event)) throw new Error("FORBIDDEN");
+}
+
 function isTrustedSecureImportRenderer(event: IpcMainInvokeEvent | IpcMainEvent): boolean {
   const win = secureImportWindow;
   return !!win &&
@@ -1290,11 +1304,13 @@ ipcMain.handle("ai-agents-history:delete-all", async (_event: IpcMainInvokeEvent
 // Vault Handlers
 // =============================================================================
 
-ipcMain.handle("vault:get-boxes", async () => {
+ipcMain.handle("vault:get-boxes", async (event: IpcMainInvokeEvent) => {
+  requireTrustedMain(event);
   return getBoxes();
 });
 
-ipcMain.handle("vault:get-box", async (_event: IpcMainInvokeEvent, id: string) => {
+ipcMain.handle("vault:get-box", async (event: IpcMainInvokeEvent, id: string) => {
+  requireTrustedMain(event);
   return getBox(id);
 });
 
@@ -1303,49 +1319,59 @@ ipcMain.handle(
   async (event: IpcMainInvokeEvent, input: Partial<Omit<VaultBox, "id" | "createdAt" | "updatedAt">>) => {
     // §9 IPC trust boundary (write channel): only the main window's main
     // frame may create boxes. Addons have no vault channel by design.
-    if (!isTrustedMainRenderer(event)) throw new Error("FORBIDDEN");
+    requireTrustedMain(event);
     return addBox(input);
   },
 );
 
 ipcMain.handle(
   "vault:update-box",
-  async (_event: IpcMainInvokeEvent, id: string, updates: Partial<Omit<VaultBox, "id" | "createdAt">>) => {
+  async (event: IpcMainInvokeEvent, id: string, updates: Partial<Omit<VaultBox, "id" | "createdAt">>) => {
+    requireTrustedMain(event);
     return updateBox(id, updates);
   },
 );
 
-ipcMain.handle("vault:delete-box", async (_event: IpcMainInvokeEvent, id: string) => {
+ipcMain.handle("vault:delete-box", async (event: IpcMainInvokeEvent, id: string) => {
+  requireTrustedMain(event);
   return deleteBox(id);
 });
 
-ipcMain.handle("vault:get-agent-boxes", async (_event: IpcMainInvokeEvent, agentId: string) => {
+ipcMain.handle("vault:get-agent-boxes", async (event: IpcMainInvokeEvent, agentId: string) => {
+  requireTrustedMain(event);
   return getAgentBoxes(agentId);
 });
 
-ipcMain.handle("vault:config-error", async () => vaultConfigError());
+ipcMain.handle("vault:config-error", async (event: IpcMainInvokeEvent) => {
+  requireTrustedMain(event);
+  return vaultConfigError();
+});
 
-ipcMain.handle("vault:get-box-content", async (_event: IpcMainInvokeEvent, boxId: string) => {
+ipcMain.handle("vault:get-box-content", async (event: IpcMainInvokeEvent, boxId: string) => {
+  requireTrustedMain(event);
   return getBoxContent(boxId);
 });
 
 ipcMain.handle(
   "vault:add-entry",
-  async (_event: IpcMainInvokeEvent, boxId: string, input: { content: string; label?: string }) => {
+  async (event: IpcMainInvokeEvent, boxId: string, input: { content: string; label?: string }) => {
+    requireTrustedMain(event);
     return addEntry(boxId, input);
   },
 );
 
 ipcMain.handle(
   "vault:update-entry",
-  async (_event: IpcMainInvokeEvent, boxId: string, entryId: string, updates: { content?: string; label?: string }) => {
+  async (event: IpcMainInvokeEvent, boxId: string, entryId: string, updates: { content?: string; label?: string }) => {
+    requireTrustedMain(event);
     return updateEntry(boxId, entryId, updates);
   },
 );
 
 ipcMain.handle(
   "vault:delete-entry",
-  async (_event: IpcMainInvokeEvent, boxId: string, entryId: string) => {
+  async (event: IpcMainInvokeEvent, boxId: string, entryId: string) => {
+    requireTrustedMain(event);
     return deleteEntry(boxId, entryId);
   },
 );
@@ -1356,7 +1382,7 @@ ipcMain.handle(
 // The request is still untrusted renderer input; importBucketToVault
 // re-validates it before any read/write (§7).
 ipcMain.handle("vault:list-importable-buckets", async (event: IpcMainInvokeEvent) => {
-  if (!isTrustedMainRenderer(event)) return [];
+  requireTrustedMain(event);
   return listImportableBuckets();
 });
 
