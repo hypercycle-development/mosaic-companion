@@ -1,0 +1,272 @@
+# Vault Write-server — WP-design
+
+> Status: **forslag til godkjenning** — ikke implementert.
+> Bygger på `vault-proposal-workflow-design.md` (WP1–WP5, implementert og akseptert) og `vault-bucket-bridge-design.md`.
+> Kode: `electron/integrations/vault/` (`index.ts`, `proposals.ts`, `crypto.ts`, `types.ts`), `electron/integrations/mosaicbot/src/main/vault-tools.ts`.
+>
+> **Revisjon 3.** §0 er erstattet av de bekreftede beslutningene D1–D14. Se «Endringslogg for revisjon 2 og 3» (§10).
+
+## 0. Forutsetninger — bekreftede beslutninger
+
+Dette er **autoritativt grunnlag**. Ingenting annet i dokumentet kan leses i strid med disse. Der en tidligere formulering gjorde det, er formuleringen rettet — ikke beslutningen.
+
+| # | Beslutning | Hvor den håndheves |
+|---|---|---|
+| D1 | Ingen direkte agentskriving til permanent Vault. | §1, I1, WP7 |
+| D2 | `propose_entry` er eneste agentbaserte skriveinngang. | WP2, WP3 |
+| D3 | Brukeren godkjenner alle permanente endringer. | §1, I1, WP4 |
+| D4 | Ingen `writeAccess` i `VaultBox`. | I7, WP1, WP7 |
+| D5 | `boxAccess` gir lesetilgang, ikke skrivetilgang. | I7, WP1 |
+| D6 | Agentforslag kan representere `create` og `update`. | §3, WP1 |
+| D7 | Agenten kan ikke utføre `update` eller `delete` direkte. | I8, WP3, WP4 |
+| D8 | Sletting er en separat, eksplisitt brukerhandling. | §3, WP6 |
+| D9 | Provenance må koble agent, proposal, godkjenningshendelse og lagret versjon. | I5, §3, WP6 |
+| D10 | Versjonering og diff skal være innebygd fra første versjon. | I9, WP0, WP5 |
+| D11 | Vault→Vault-linking er fremtidig arbeid og skal ikke implementeres nå. | §3, §8 |
+| D12 | Versjonslager: eget `box-versions.json` per boks. Historikken bygges ikke inn i boksinnholdet, og krypteres med samme mekanisme og `boxId`-binding som Vault-innholdet. Atomicitet og gjenoppretting mellom versjonsfilen og boksfilen håndteres i WP0. | WP0, §9 |
+| D13 | Retention: de 20 nyeste snapshot-versjonene per entry beholdes, pluss entryens opprinnelige snapshot — det vil si første snapshot for den aktuelle entryen, ikke global revisjon 1. Ingen tidsbasert prunning. Tombstones omfattes ikke av denne regelen. | WP0, §9 |
+| D14 | Tombstones lagres i samme revisjonslogg (`box-versions.json`) som snapshots, ikke i en egen fil, og beholdes uten prunning i v1. En tombstone inneholder `kind: "tombstone"`, global revisjon, `entryId`, `deletedAt`, `lastLabel` og `lastContent`. | WP0, WP6, §9 |
+
+Eldre forutsetninger som fortsatt gjelder, og som ikke er i konflikt med D1–D11: at forslags-køen finnes (`proposals.ts:209,376`), at dagens agentflate er `list_boxes`/`read_box`/`propose_entry` (`vault-tools.ts`), og at ulesbar boks (`BoxContentResult.state === "unreadable"`, `types.ts:91`) aldri må skrives til.
+
+### 0.1 Presisering: intent-typer er ikke agent-rettigheter
+
+Dette gjelder uansett hvordan kontrakten senere utvides:
+
+- At `VaultWriteIntent` har — eller senere får — en `kind: "delete"` eller `kind: "link"`, betyr **ikke** at en agent har rett til å utføre sletting eller kobling. Typen finnes som kontraktsfesting av en operasjon brukeren kan utføre, eller som et fremtidig arbeidsspor — ikke som en tilgang agenten har.
+- `parseIntent` avviser `delete` og `link` fra agent-kontekst **før** de når køen, med en grunn som sier hva agenten kan gjøre i stedet. Det er ikke en valideringsdetalj som kan konfigureres bort.
+- Samme regel gjelder `merge`, fordi den inneholder sletting (se §3.4).
+- Ingen fremtidig utvidelse av kontrakten kan gi agenten slettings- eller koblingsrett uten at D1/D3/D7/D8 først endres eksplisitt. Kontrakten kan ikke utvide agentens rettigheter stilltiende.
+
+## 1. Hva write-serveren er — og ikke er
+
+**Er:** den eneste sanksjonerte inngangsporten for *agent-initierte* mutasjoner. Den tar imot skriveintensjoner, validerer dem, legger dem i proposal-køen og lar brukeren avgjøre. Den eier også revalideringen i det brukeren trykker «godkjenn».
+
+**Er ikke:** en ny skrivevei til disk, og ikke en rettighet. Ingen ny krypto, ingen omgåelse av `addEntry`/`updateEntry`/`deleteEntry`. Write-serveren er et *kontrakts- og valideringslag* foran den mekanismen som allerede virker.
+
+En presisering om «ingen ny fil-I/O»: WP0 innfører et versjonslager, så det tilkommer skriving av versjoner. Det er den eneste nye I/O-en, den skjer i samme atomiske operasjon som entry-mutasjonen, og den går gjennom `vault/`-laget — ikke rundt det. Alle andre skriveveier er uendret (jf. WP7).
+
+**Er heller ikke:** en måte å gjøre sletting til en agent-operasjon. Sletting er en brukerhandling (D8) som write-serveren ikke formidler på agentens vegne.
+
+Grunnen til å skille den ut: idag er `proposeEntry` create-only. Det holder for «her er noe du bør ta vare på», men ikke for kuratoren, som skal slå sammen duplikater og oppdatere utdaterte entries. `update` er den manglende brikken (D6). Sammenslåing som *forutsetter sletting* av de absorberte entries er derimot ikke en agent-operasjon — den blir en update av den overlevende pluss en brukerinitiert sletting (se §3.4 og WP3).
+
+## 2. Invariantene
+
+| # | Invariant | Håndheves i |
+|---|---|---|
+| I1 | Ingen agent-mutasjon uten brukerens godkjenning | `proposals.ts` (decide-laget) |
+| I2 | Ett intent bærer base-revisjonen det ble beregnet mot | `write-intents.ts` + `types.ts` |
+| I3 | Ulesbar boks skrives aldri til — verken ved forslag eller ved decide | `getBoxContent` → `unreadable` ⇒ avvis |
+| I4 | Avvisning er billig, godkjenning er dyr: kvoter, dedup og batch før køen | `proposals.ts` (eksisterende tak) |
+| I5 | Hver lagret versjon bærer provenance: `agentId` + `proposalId` + godkjenningshendelse + revisjon (D9) | `VaultEntrySource` |
+| I6 | Write-serveren muterer kun gjennom de eksisterende entry-funksjonene | `index.ts:396,424,450` |
+| I7 | Tilgang er lesetilgang: `boxAccess` gir ikke skrivetilgang, og `VaultBox` har intet `writeAccess`-felt (D4, D5) | `types.ts` + WP7 |
+| I8 | Agenten kan ikke utføre `update` eller `delete` direkte; kun foreslå `create`/`update` (D6, D7) | WP3 + WP7 |
+| I9 | Hver mutasjon etterlater en lesbar versjon med diff, fra første versjon (D10) | `versions`-laget (WP0) |
+
+I2 og I9 er de nye og de viktigste. Et update-intent som er laget mot en entry som siden er endret, må **ikke** skrives blindt ved decide — det er samme klasse feil som `?? []`-buggen i `BoxContentResult`: en kollaps som ser vellykket ut og ødelegger data. Og uten versjoner finnes ingen måte å vise brukeren hva godkjenningen faktisk gjorde (D10).
+
+## 3. Kontrakt: `VaultWriteIntent`
+
+Ny fil `electron/integrations/vault/write-intents.ts`, typer i `types.ts`. Ren validering, ingen I/O.
+
+### 3.1 Agent-tillatte kinds
+
+```ts
+/** Base for intents som rammer en eksisterende entry. */
+interface WriteIntentBase {
+  boxId: string;
+  /** Entryens monotone revisjonsteller, lest av serveren ved innlevering. */
+  baseRevision: number;
+}
+
+/** Det en agent kan foreslå (D6). Ingenting annet. */
+export type VaultWriteIntent =
+  | { kind: "create"; boxId: string; label?: string; content: string }
+  | ({ kind: "update"; entryId: string; label?: string; content: string } & WriteIntentBase);
+```
+
+### 3.2 Reserverte kinds — ikke agent-rettigheter
+
+Disse er dokumentert fordi kontrakten må være entydig, men de er **avvist for agenter** (§0.1):
+
+| Kind | Status | Begrunnelse |
+|---|---|---|
+| `delete` | Finnes ikke som agent-intent. Sletting er en brukerhandling i UI. | D7, D8 |
+| `link` | Ikke implementert. Fremtidig arbeid med eget design. | D11 |
+| `merge` | Ikke en agent-intent i v1, fordi den inneholder sletting. | D7, D8 — se §3.4 |
+
+En eventuell fremtidig `kind: "delete"` i typen er en operasjon **brukeren** kan initiere; den gir ikke agenten en ny inngang.
+
+### 3.3 Revisjon: monotonisk teller, ikke `updatedAt`
+
+`VaultEntry` får feltet `revision: number`.
+
+- Tildeles av write-serveren ved hver vellykket mutasjon: `revision = forrige + 1`.
+- Monotoni per entry, ikke per boks. Starter på 1 ved create.
+- `baseRevision` er den `revision` entryen hadde da forslaget ble laget, og settes av serveren ved innlevering — aldri av agenten. Ellers kan agenten oppgi en revisjon den ikke har sett.
+- `updatedAt` beholdes for visning og sortering, men brukes **ikke** til konfliktdeteksjon: et tidsstempel kan ikke skille to endringer i samme millisekund, og kan heller ikke skille «ingen endring» fra «endret og endret tilbake».
+
+### 3.4 Sammenslåing uten agent-sletting
+
+`merge` bandt tidligere `update` + `delete` i ett intent. Det strider mot D6/D7/D8. v1-modellen er todelt:
+
+1. Agenten foreslår **én `update`** på den overlevende entryen, med innholdet sammenslått.
+2. Brukeren sletter de absorberte entries som en egen, eksplisitt handling i UI (D8).
+
+Konsekvens: en sammenslåing kan ikke fullføres av agenten alene, og den overlevende entryens `source` må føre videre hvilke `entryId`-er som ble absorbert (WP6), slik at slettingen kan forklares i ettertid.
+
+### 3.5 Øvrige regler
+
+- Ukjent `kind` avvises eksplisitt. Ingen coercing til `create` — en slik implisitt default er nettopp hvordan et feilklassifisert forslag havner som ny entry i stedet for å bli avvist.
+- `parseIntent` avviser `delete`, `link` og `merge` fra agent-kontekst med egen grunn som peker på riktig vei (brukerhandling / ikke støttet), før køen nås.
+- Intet intent uten boks-tilgang: `ctx` bærer `agentId`, `boxId` og `canAgentAccessBox`-resultatet (`index.ts:276`). Tilgangen er lesetilgang (D5) og sjekkes på nytt ved decide.
+- `update` uten reell innholdsendring er ikke et gyldig forslag — ingen støy i godkjenningskøen.
+
+## 4. WP-ene
+
+### WP0 — Revisjon og versjonslager (ny)
+
+D10 gjør versjonering til en forutsetning, ikke et tillegg: WP4 kan ikke sammenligne `baseRevision` før feltet finnes, og WP5 kan ikke vise diff før versjonene lagres. Derfor nytt WP før intent-kontrakten — eneste endring i rekkefølgen, se §5.
+
+- `types.ts`: `VaultEntry.revision: number`; `VaultEntryVersion` (`entryId`, `revision`, `label`, `content`, `source`, `createdAt`).
+- Versjonen skrives i samme atomiske operasjon som entry-mutasjonen — ingen tilstand der entryen er oppdatert men versjonen mangler.
+- Migrering: eksisterende entries får `revision: 1` ved første lesing/skriving; dagens filformat må kunne leses uendret.
+- **Akseptanse:** create gir `revision 1`; to påfølgende updates gir 2 og 3; versjonen kan leses tilbake og matcher innholdet ved den revisjonen.
+
+### WP1 — Intent-kontrakt og validering
+
+- `types.ts`: `VaultWriteIntent`, `VaultWriteIntentKind`.
+- `write-intents.ts`: `parseIntent(input: unknown, ctx) → Ok<intent> | Reject<reason>` og `describeIntent(intent) → string` (brukes av UI og revisjonslogg).
+- `parseIntent` avviser `delete`, `link` og `merge` fra agent-kontekst med egen grunn (§0.1, §3.2).
+- **Akseptanse:** `create` og `update` parser; `delete`/`link`/`merge` gir `Reject` med grunn som peker på riktig vei; ukjent kind og manglende felt gir `Reject` med lesbar grunn; modulen importeres i test uten Electron (ingen I/O i den).
+
+### WP2 — Køen bærer intents
+
+- `VaultProposal` får `intent: VaultWriteIntent`. Create-intents mappes 1:1 fra dagens `proposeEntry`-input, så eksisterende forslag på disk og `attachProposalSource` (`proposals.ts:498`) forblir kompatible.
+- `proposeEntry` beholdes som tynn innpakning: `proposeEntry(x) ≡ proposeIntent({kind:"create", ...x})`. Én kodevei inn.
+- Kvotene i `proposals.ts` (pending-TTL, maks pending per agent, total tak, dedup på normalisert innhold+label, avvisningsminne) gjelder **per intent**, ikke per kall. Det er det som gjør batch trygt.
+- **Akseptanse:** samme create-forslag via gammel og ny inngang gir identisk `VaultProposal` (bortsett fra id/tid); TTL-utløp og avvisningsminne uendret; gammel lagret kø leses uten migrering.
+
+### WP3 — Agentflate (fortsatt propose-only)
+
+- `vault-tools.ts`: `propose_update` og `propose_batch`. **Ikke** `propose_delete` — sletting er ikke en agent-operasjon (D8) — og ingen `write_*`, ingen direkte `delete_entry`, ingen koblingsverktøy (D11).
+- Verktøybeskrivelsene skal ikke antyde skriving: «foreslå», ikke «lagre». Feilmeldingen ved avvist intent skal si hva agenten kan gjøre i stedet (les entryen på nytt → nytt forslag), ikke bare «nei».
+- Batch: maks **10** intents per kall (bekreftet, §9), alle eller ingen admitteres.
+- **Akseptanse:** en agent uten boks-tilgang får avslag på begge verktøy; `propose_update` mot en entry som ikke finnes gir `Reject`, ikke et tomt forslag; et kall med 11 intents avvises før admit.
+
+### WP4 — Decide-time revalidering
+
+`decideProposal` (`proposals.ts:376`) må før skriving: lese boksen på nytt, avvise `unreadable`, slå opp entryen, sammenligne `baseRevision` mot `entry.revision`, og sjekke at agenten fortsatt har tilgang.
+
+| Utfall | Betydning | Skriving |
+|---|---|---|
+| `applied` | Alt stemmer | Ja, via `addEntry`/`updateEntry` med `via:"proposal"`, ny `revision`, ny versjon |
+| `stale` | `entry.revision > baseRevision` | Nei — forslaget får egen status `stale`, ligger synlig til TTL, kan ikke godkjennes |
+| `conflicted` | Entryen finnes ikke lenger (slettet av bruker) | Nei — `update` mot borte entry er alltid konflikt |
+| `invalid` | Boks utilgjengelig/ulesbar, eller ugyldig intent | Nei |
+
+- `stale` og `conflicted` er **ikke** det samme som avvisning: de skal ikke inn i avvisningsminnet, ellers lærer agenten feil leksjon (at forslaget var dårlig, ikke at verden endret seg).
+- Forslaget beholder sitt `intent.baseRevision` uendret gjennom hele levetiden; revalideringen er en sammenligning, ikke en oppdatering. Ellers kunne et forslag «helbredes» ved å bli liggende.
+- **Akseptanse:** test som endrer entryen mellom forslag og decide gir `stale` og urørt boks; test som sletter boksen gir `invalid` og urørt fil; happy path gir `applied`, `source.via === "proposal"` og en ny lesbar versjon.
+
+### WP5 — Diff i godkjennings-UI
+
+- `VaultPage.tsx`: ett forslag = ett kort. Diffen hentes fra versjonslageret (WP0): `update` viser før (versjonen ved `intent.baseRevision`) og etter (intentens innhold) som linjevis `+`/`-`-diff. Ingen side-ved-side i v1.
+- Diffen må komme fra samme revalidering som WP4 bruker. Ellers viser UI noe annet enn det som faktisk skrives — og da er godkjenningen ikke informert (D3).
+- Et `propose_batch`-kall med N intents vises som *ett* gruppert kort med N rader, med «godkjenn alle» som en eksplisitt handling. Hver rad beholder egen status: en `stale` rad kan ikke godkjennes, men stopper ikke de andre.
+- `stale` vises med *hva* som endret seg siden `baseRevision`, ikke bare «utdatert». Poenget er at brukeren skal kunne avgjøre om agentens forslag fortsatt er relevant før hen ber om et nytt.
+- **Akseptanse:** batch med 3 intents gir 1 gruppert kort med 3 rader; `update` viser faktiske linjeforskjeller mot forrige versjon; `update` uten reell endring vises som «ingen endring» og kan ikke godkjennes.
+
+### WP6 — Provenance og sporbarhet
+
+- Hver lagrede versjon bærer i `source`: `agentId`, `proposalId`, revisjon og tidspunkt for godkjenningshendelsen (D9). Uten denne koblingen kan ikke spørsmålet «hvor kom denne teksten fra, og hvem godkjente den» besvares i ettertid — og da er provenance en påstand, ikke et spor.
+- Sletting utført av **brukeren** etterlater en tombstone i revisjonsloggen (`entryId`, `label`, `deletedAt`, `actor: "user"`, og `absorbedInto` når den ble slått sammen). Selve entryen fjernes som idag. Tombstone er det som gjør §3.4 sporbart: når brukeren sletter de absorberte entries etter en sammenslåing, skal loggen vise at de ble absorbert i en navngitt entry — ikke bare at de forsvant.
+- Den overlevende entryens `source` fører videre hvilke `entryId`-er som ble absorbert, slik at sammenslåingen er lesbar fra begge sider.
+- **Akseptanse:** en godkjent `update` gir en versjon der `source.proposalId` peker på forslaget som ble godkjent; en brukersletting gir tombstone med `actor: "user"` og ingen endring i de gjenstående entries.
+
+### WP7 — Vakt mot direkte skriving
+
+- Utvid den statiske testen som allerede dekker webview-/IPC-guards: ingen modul utenfor `vault/` (og utenom `main.ts` IPC-laget) skal kalle `addEntry`/`updateEntry`/`deleteEntry`/`saveBoxContent`. `vault-tools.ts` skal kun importere lese- og propose-funksjoner.
+- **Akseptanse:** testen feiler hvis noen legger `addEntry` i `vault-tools.ts`. Det er I6 og I8 gjort kjørbart.
+
+## 5. Rekkefølge og avhengigheter
+
+WP0 → WP1 er hard avhengighet. WP1 → WP2 er hard avhengighet. WP3 krever WP2. WP4 krever WP0+WP1+WP2, men **ikke** WP3 (decide-laget kan testes uten agentflate). WP5 krever WP4. WP6 og WP7 er uavhengige og kan tas når som helst.
+
+Anbefalt rekkefølge: **WP0 → WP1 → WP2 → WP4 → WP5 → WP3 → WP6 → WP7**. WP0 er nytt og ligger først fordi D10 gjør revisjon og versjoner til grunnlag, ikke påbygg (se §3.3). WP3 kommer etter WP4/WP5: å åpne agentflaten for update før revalidering og diff finnes, er å invitere datatap gjennom et grensesnitt brukeren ikke kan vurdere.
+
+## 6. Feilmodi som må håndteres eksplisitt
+
+| Feilmodi | Krav |
+|---|---|
+| To agenter foreslår update av samme entry | Begge kan ligge i køen; den andre blir `stale` ved decide |
+| Bruker redigerer entryen for hånd mellom forslag og decide | Samme: `stale`. Brukeren er alltid vinneren |
+| Boks låst/utilgjengelig under decide | `invalid`, ingen skriving, ingen halv tilstand |
+| Krypto utilgjengelig (`encryptionStatus` ≠ protected) | Skriving nektes med samme grunn som ved lesing; ikke fall stille tilbake til klartekst |
+| Batch der ett intent er ugyldig | Hele batchen avvises ved innlevering (I4), ikke delvis |
+| Køen vokser over taket | Avvis nye intents med tydelig grunn; ikke kast eldste |
+
+## 7. Testplan
+
+- Enhet: `write-intents.ts` (parse/reject/describe; `delete`, `link`, `merge` avvises fra agent-kontekst).
+- Enhet: `proposals.ts` (kvoter per intent, batch-atomicitet, `stale` vs avvisningsminne).
+- Enhet: revisjon og versjonslager (WP0) — monotoni, atomicitet mellom entry og versjon, migrering av eksisterende fil.
+- Enhet: revalideringsmatrisen i WP4, tabell-drevet.
+- Integrasjon: forslag → decide → les boks → verifiser `source`, `revision` og at `updatedAt` er bumpet.
+- Regresjon: gammel kø på disk leses; `attachProposalSource` uendret; eksisterende proposal-tester grønne uten endring.
+- Statisk: WP7-vakten.
+
+## 8. Ikke-mål for denne leveransen
+
+- Ingen direkte agentskriving, ingen `writeAccess`, ingen utvidelse av `boxAccess` til skrivetilgang (D1, D4, D5).
+- Ingen agent-`delete`. Sletting er en brukerhandling (D7, D8).
+- Ingen `link`/Vault→Vault-kobling (D11). Koblingsprotokollen er eget fremtidig arbeid og skal designes før noe implementeres.
+- Ingen `merge`-intent for agenter; sammenslåing skjer som `update` + brukersletting (§3.4).
+- Ingen auto-godkjenning, ingen tidsstyrt kurator-skriving.
+- Ingen flytting av entries mellom bokser.
+- Ingen endring i kryptering, atomisk skriving eller `BoxContentResult`.
+- **Ikke** utsatt: versjonering og diff. Det er innebygd fra første versjon (D10) og ligger i WP0 — ikke i denne listen.
+
+## 9. Åpne punkter
+
+Besluttet i revisjon 2 (se §0), og dermed ikke lenger åpne:
+
+- Revisjonsidentifikator: monoton teller `revision` i `VaultEntry`, ikke `updatedAt` — D10 og §3.3.
+- Batch-tak: 10 intents per `propose_batch`-kall — WP3.
+- `stale`-forslagets levetid: ligger synlig til TTL, merket og ikke godkjennbart — WP4.
+- Sammenslåing: agent foreslår `update`, bruker sletter de absorberte — §3.4.
+
+Besluttet i revisjon 3 (se §0):
+
+- **Versjonslagerets form:** eget `box-versions.json` per boks; historikken bygges ikke inn i boksinnholdet, og krypteres med samme mekanisme og `boxId`-binding som Vault-innholdet. Atomicitet og gjenoppretting mellom versjonsfilen og boksfilen håndteres i WP0 — D12.
+- **Hvor lenge versjoner beholdes:** de 20 nyeste snapshot-versjonene per entry, pluss entryens opprinnelige snapshot (første snapshot for den aktuelle entryen, ikke global revisjon 1). Ingen tidsbasert prunning. Tombstones omfattes ikke — D13.
+- **Tombstone-format:** tombstones ligger i samme revisjonslogg (`box-versions.json`) som snapshots, ikke i egen fil, og beholdes uten prunning i v1. Felter: `kind: "tombstone"`, global revisjon, `entryId`, `deletedAt`, `lastLabel`, `lastContent` — D14.
+
+Fortsatt reelt åpent:
+
+Ingen. De tre spørsmålene som sto her, er besvart av D12–D14.
+
+## 10. Endringslogg
+
+Revisjon 2 erstatter §0 og bringer resten av dokumentet i samsvar med D1–D11. Konkrete endringer:
+
+| Hvor | Før | Nå |
+|---|---|---|
+| §0 | F1–F6, rekonstruert fra arbeidsminnet | D1–D11, brukerbekreftet |
+| §1 | «update/delete-intents» som løsningen for kuratoren | `update` er den manglende brikken; sletting er en brukerhandling |
+| §2 | I5 dekket bare `via`/`agentId`/`proposalId` | I5 dekker også godkjenningshendelse og revisjon (D9); I7–I9 lagt til |
+| §3 | Fem kinds, hvorav `delete`/`merge`/`link` var agent-tillatt | Kun `create`/`update` er agent-intents; `delete`/`merge`/`link` avvises eksplisitt |
+| §3.3 | `baseRevision` = `updatedAt` | `revision`-teller; `updatedAt` bare til visning |
+| §3.4 | `merge` = update + delete i ett intent | `update` + separat brukersletting |
+| §4 | WP1–WP7 | WP0 (revisjon + versjoner) lagt til først |
+| WP3 | `propose_delete` fantes | Fjernet; kun `propose_update` og `propose_batch` |
+| WP5 | Diff kom «fra beslutningen» | Diff fra versjonslageret (WP0) |
+| §8 | Versjonering+diff var ikke-mål | Versjonering+diff er innebygd (D10); det som er ikke-mål er `link`, agent-`delete` og `writeAccess` |
+| §9 | Fire åpne spørsmål | Tre av dem er besvaret av D1–D11; tre nye, snevrere spørsmål står igjen |
+
+Det viktigste å merke seg: `delete` er ikke lenger en agent-operasjon noe sted i dokumentet, og versjonering er flyttet fra «senere» til «først». Begge var motsetninger mot de bekreftede beslutningene, ikke smaksspørsmål.
+
+### Revisjon 3 — D12–D14 besluttet og innarbeidet
+
+WP0s tre åpne spørsmål i §9 er besluttet og innarbeidet: **D12** (eget `box-versions.json` per boks, kryptert som Vault-innholdet, atomicitet og gjenoppretting i WP0), **D13** (retention: 20 nyeste snapshots per entry pluss entryens opprinnelige snapshot; ingen tidsbasert prunning; tombstones unntatt) og **D14** (tombstones i samme revisjonslogg som snapshots, uten prunning i v1, med feltene `kind`, global revisjon, `entryId`, `deletedAt`, `lastLabel`, `lastContent`). Endret: §0-tabellen fikk D12–D14; §9 flyttet de tre spørsmålene fra «Fortsatt reelt åpent» til ny «Besluttet i revisjon 3». Ingen andre beslutninger, invariantet, WP-er eller tekniske føringer er endret.
