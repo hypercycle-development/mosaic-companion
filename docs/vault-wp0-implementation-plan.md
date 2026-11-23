@@ -19,7 +19,7 @@ Branch: `feat/context-economy`.
 | 1 | Canonical identity module + tests + summarized test runner | ✅ Done (`62c040e`) |
 | 2 | Record envelope (generic seal/open, strict no-plaintext-fallback) | ✅ Done (`06dd1d5`) |
 | 3 | Journal module and journal format | ✅ Done (`4709771`) |
-| 4 | Version store, snapshots and tombstones | ⬜ Not started (open: D13 retention trigger) |
+| 4 | Version store, snapshots and tombstones | ✅ Done (`55d69a5`) |
 | 5 | Wire J→V→C→P→delete-J into the approved write flow | ⬜ Not started |
 | 6 | Crash, recovery and integration tests | ⬜ Not started |
 | 7 | Docs alignment and preparation for the next work packages | ⬜ Not started |
@@ -62,15 +62,31 @@ Branch: `feat/context-economy`.
   for a foreign boxId is rejected; a second concurrent transaction for the same box is
   rejected; sealed format, no plaintext.
 
-### Step 4 — Version store, snapshots and tombstones
-- New module owning `box-versions.json` (D12): sealed with the same envelope mechanism
-  and `boxId` binding as box content.
-- Snapshots with retention D13 (20 newest per entry + the entry's original snapshot; no
-  time-based pruning) and tombstones D14 (same file, no pruning in v1, fields per §11.10).
-- **Open clarification (resolve during Step 4):** when D13 retention is enforced —
-  eagerly on each write or lazily on read — is not fixed by the design; lock the
-  trigger model before implementing pruning.
-- Acceptance: snapshot append/retention enforced; tombstones recorded; digest checks.
+### Step 4 — Version store, snapshots and tombstones (done)
+- Landed in `55d69a5`: `electron/integrations/vault/versions.ts` and
+  `tests/vault/versions.test.ts` (37 checks), wired into `npm test` via
+  `test:vault-versions`; design doc updated in the same commit.
+- **Open clarification resolved — retention trigger is eager (D15):** retention runs
+  inside the same atomic write as each append, after the new revision is in the list
+  and before sealing. The revision just written can therefore never be pruned, and
+  the 1 MiB size check sees the bytes retention actually leaves behind. Lazy
+  (read-time) retention was rejected: it leaves the live box file as the only copy
+  of "before" until someone happens to read.
+- `lastSeq` is persisted, not derived (D17): retention may shorten `revisions` without
+  rewinding the numbering; the next revision is always `lastSeq + 1`, minted here and
+  borrowed by the journal at J-phase (D14).
+- Tombstones are never pruned (D16) and carry `previousDigest` — the digest of the
+  snapshot they supersede, or `null` when the entry had no recorded history — so a
+  later restore is checkable against what was actually deleted.
+- Over-budget writes are refused, not trimmed: a write that would exceed
+  `MAX_VERSIONS_BYTES` (1 MiB) records no revision. Pruning is self-healing — a log
+  already over the per-entry limit is trimmed on its next write, no separate
+  compact step.
+- Deliberately not here: transaction orchestration and recovery R1–R4 over the
+  journal — wiring the five phases into the write path is step 5.
+- Acceptance: met — snapshot append with D13 retention (20 newest per entry + the
+  entry's first snapshot); tombstones recorded; digest verification on read; corrupt
+  or foreign logs block writes for the box (R4); sealed format, no plaintext.
 
 ### Step 5 — Wire J→V→C→P→delete-J into the approved write flow
 - The five-phase transaction over the two shared files (§11.1): J (append journal) →
