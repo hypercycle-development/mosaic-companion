@@ -16,8 +16,12 @@
  * proposal integration (P2–P4), deleteBox records — later steps wire those.
  *
  * Single-instance assumption (§11.9): mutations of shared files happen in
- * the main process without file locking; `app.requestSingleInstanceLock()`
- * guarantees one writer. This module adds no lock of its own.
+ * the main process without file locking, so this module adds no lock of its
+ * own. `app.requestSingleInstanceLock()` provides exactly one writer only
+ * while `MOSAIC_ALLOW_MULTI_INSTANCE !== "1"`; when that flag is set the lock
+ * is bypassed entirely. Multi-instance is sound only if every process uses a
+ * separate, isolated `MOSAIC_USER_DATA_DIR`; several processes sharing one
+ * userData profile are unsupported and can produce concurrent writes.
  */
 
 import { app } from "electron";

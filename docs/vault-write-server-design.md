@@ -4,9 +4,9 @@
 > Bygger på `vault-proposal-workflow-design.md` (WP1–WP5, implementert og akseptert) og `vault-bucket-bridge-design.md`.
 > Kode: `electron/integrations/vault/` (`index.ts`, `proposals.ts`, `crypto.ts`, `types.ts`), `electron/integrations/mosaicbot/src/main/vault-tools.ts`.
 >
-> **Revisjon 3.** §0 er erstattet av de bekreftede beslutningene D1–D14. Se «Endringslogg for revisjon 2 og 3» (§10).
+> **Revisjon 3–5.** §0 er erstattet av de bekreftede beslutningene D1–D17. Versjonsloggens format, `lastSeq` og eager retention er presisert i §11.7 og §11.11. Se endringsloggen (§10).
 
-## 0. Forutsetninger — bekreftede beslutninger
+## 0. Forutsetninger — bekreftede beslutninger (D1–D17)
 
 Dette er **autoritativt grunnlag**. Ingenting annet i dokumentet kan leses i strid med disse. Der en tidligere formulering gjorde det, er formuleringen rettet — ikke beslutningen.
 
@@ -26,6 +26,9 @@ Dette er **autoritativt grunnlag**. Ingenting annet i dokumentet kan leses i str
 | D12 | Versjonslager: eget `box-versions.json` per boks. Historikken bygges ikke inn i boksinnholdet, og krypteres med samme mekanisme og `boxId`-binding som Vault-innholdet. Atomicitet og gjenoppretting mellom versjonsfilen og boksfilen håndteres i WP0. | WP0, §9 |
 | D13 | Retention: de 20 nyeste snapshot-versjonene per entry beholdes, pluss entryens opprinnelige snapshot — det vil si første snapshot for den aktuelle entryen, ikke global revisjon 1. Ingen tidsbasert prunning. Tombstones omfattes ikke av denne regelen. | WP0, §9 |
 | D14 | Tombstones lagres i samme revisjonslogg (`box-versions.json`) som snapshots, ikke i en egen fil, og beholdes uten prunning i v1. En tombstone inneholder `kind: "tombstone"`, global revisjon, `entryId`, `deletedAt`, `lastLabel` og `lastContent`. | WP0, WP6, §9 |
+| D15 | Eager retention: D13 håndheves i samme atomiske transaksjon som skriver revisjonen — gamle snapshots fjernes i samme skriving, ikke ved en egen opprydding i etterkant. `box-versions.json` vokser dermed ikke forbi retention-grensen i normal drift, og `MAX_VERSIONS_BYTES` er en sikring mot feil, ikke en forventet tilstand. | WP0, §11.7, §11.11 |
+| D16 | Slettede entries beholder sine eksisterende snapshots i v1; sletting legger bare til en tombstone. Ingen særskilt pruning av snapshots ved sletting. | WP0, WP6, §11.11 |
+| D17 | Versjonsloggen har eksplisitt formatversjon (`formatVersion: 1`) og en persistent `lastSeq`. `lastSeq` er monoton og kan ikke gå tilbake, heller ikke når retention eller sletting fjerner revisjoner. Neste revisjon utledes fra `lastSeq`, aldri fra `revisions.length`. | WP0, §11.11 |
 
 Eldre forutsetninger som fortsatt gjelder, og som ikke er i konflikt med D1–D11: at forslags-køen finnes (`proposals.ts:209,376`), at dagens agentflate er `list_boxes`/`read_box`/`propose_entry` (`vault-tools.ts`), og at ulesbar boks (`BoxContentResult.state === "unreadable"`, `types.ts:91`) aldri må skrives til.
 
@@ -276,13 +279,21 @@ WP0s tre åpne spørsmål i §9 er besluttet og innarbeidet: **D12** (eget `box-
 
 Den separat godkjente beslutningsrapporten (J → V → C → P → slett J) er innarbeidet som §11: transaksjonsmodellen, kryptert `box-txn.json` med journal-envelope og crypto-API-krav (dagens `sealEntries`/`openRecord` støtter ikke journalformatet — generalisering er implementeringskrav, ikke eksisterende funksjonalitet), recovery R1–R4 med verifisering før rollback, proposal P1–P4 med `proposalId` (format `prop-<ms>-<rand>` fra eksisterende kode) som primær idempotensnøkkel og symmetrisk kobling til `entry.source`, deleteBox-recovery D1–D9, kanonisk serialisering med logiske SHA-256-digester, `MAX_ENTRY_BYTES` = 256 KB og `MAX_JOURNAL_BYTES` = 1 MB, skriveblokkering ved korrupt journal/versjonslogg, full serialiseringskontrakt med single-instance-forutsetningen (`app.requestSingleInstanceLock()`), og migrering/retention/snapshots/tombstones i samsvar med D12–D14. D1–D14 i §0, WP-rekkefølgen og avhengighetene er uendret; §11 er presisering av hvordan WP0/WP4 gjennomføres.
 
+### Revisjon 5 — D15–D17: versjonsloggens format, `lastSeq` og eager retention
+
+Tre beslutninger som ble synlige først da D12–D14 skulle omsettes i kode er besluttet og innarbeidet: **D15** (retention håndheves i samme atomiske transaksjon som skriver revisjonen, ikke som egen opprydding), **D16** (slettede entries beholder sine snapshots i v1; sletting legger bare til en tombstone) og **D17** (`formatVersion: 1` og persistent, monoton `lastSeq` i `box-versions.json`; neste revisjon utledes fra `lastSeq`, aldri fra `revisions.length`).
+
+Endret: §0-tabellen fikk D15–D17 og overskriften er nå «D1–D17»; §11.7 fikk `MAX_VERSIONS_BYTES` = 1 MB, sjekket *etter* at eager retention har kjørt; ny **§11.11** beskriver formatversjon, `lastSeq` og eager retention i detalj, inkludert den nødvendige kodeendringen i `append` (`versions.ts`). §11-innledningen sier nå D1–D17. Ingen andre beslutninger, invarianter, WP-er eller tekniske føringer er endret.
+
+Merk at D17 ikke er en kosmetisk presisering: dagens `append` (`versions.ts:424–435`) og `peekNextSeq` (`versions.ts:297–309`) utleder neste revisjon fra `revisions.length`. Med retention ville det dele ut nummer på nytt etter en prunning. `lastSeq` må derfor lagres, og kontiguitetssjekken må sammenligne mot `lastSeq + 1`.
+
 ---
 
 ## 11. Revisjon 4 — Journal- og recovery-arkitekturen (godkjent, innarbeidet)
 
 > Denne delen innarbeider den tidligere separat godkjente journal- og recovery-arkitekturen
 > (beslutningsrapporten J → V → C → P → slett J) som en del av det autoritative
-> implementeringsgrunnlaget. D1–D14 i §0 er uendret; alt her er presisering av **hvordan**
+> implementeringsgrunnlaget. D1–D17 i §0 gjelder uendret; alt her er presisering av **hvordan**
 > WP0/WP4 skrivingen gjennomføres, ikke nye retninger.
 
 ### 11.1 Transaksjonsmodellen: J → V → C → P → slett J
@@ -393,6 +404,7 @@ Sletting av en hel boks er en egen transaksjon med egen journal-record i `box-tx
 |---|---|---|
 | `MAX_ENTRY_BYTES` | **256 KB** (kanonisk JSON av entry-innhold) | Avvises i `parseIntent`/validering før J — forslaget får `invalid`, aldri kø |
 | `MAX_JOURNAL_BYTES` | **1 MB** (total `box-txn.json`) | Sjekkes før append; overskrides → skriving nektes med tydelig grunn, ingen kasting av eldste records (jf. §6-køprinsippet) |
+| `MAX_VERSIONS_BYTES` | **1 MB** (total `box-versions.json`) | Sjekkes etter at eager retention (§11.11) har kjørt, før skriving. Grensen kan dermed ikke avvise en skriving som retention selv ville ha løst. Overskrides den likevel → skriving nektes med tydelig grunn; historikk kastes aldri stille |
 
 ### 11.8 Skriveblokkering ved korrupt tilstand
 
@@ -407,13 +419,22 @@ returnerer `invalid` med grunn som peker på hvilken fil som blokkerer.
 - De delte filene (`vault.json`, boksfil, `box-versions.json`, `box-txn.json`,
   `vault-proposals.json`) skrives utelukkende fra **main-prosessen**, via
   `writeFileAtomic` (write-temp-then-rename med fsync — eksisterende primitiv).
-- **Single-instance-forutsetningen:** Electron-appen kjører med
-  `app.requestSingleInstanceLock()` (`main.ts`), og WP-designet forutsetter at det finnes
-  nøyaktig én skriveprosess. Alle mutasjoner av delte filer skjer derfor uten låsing i v1;
-  denne forutsetningen dokumenteres eksplisitt som en forutsetning, ikke en garanti som
-  håndheves i filformatet. Dersom multi-instance noen gang åpnes
-  (`MOSAIC_ALLOW_MULTI_INSTANCE`), må en fil-lås eller serialisering innføres **før** —
-  journalmodellen gir ikke i seg selv beskyttelse mot to samtidige skrivere.
+- **Single-instance-forutsetningen:** Electron-appen tar `app.requestSingleInstanceLock()`
+  (`main.ts`), som gir **én skriveprosess** så lenge `MOSAIC_ALLOW_MULTI_INSTANCE !== "1"`.
+  WP-designet forutsetter at det finnes nøyaktig én skriveprosess, og alle mutasjoner av
+  delte filer skjer derfor uten låsing i v1. Dette er en forutsetning, ikke en garanti som
+  håndheves i filformatet.
+- **Når `MOSAIC_ALLOW_MULTI_INSTANCE=1`, omgås låsen fullstendig:** `main.ts` kaller da ikke
+  `requestSingleInstanceLock()` i det hele tatt, og to prosesser kan skrive til de samme
+  filene samtidig. Multi-instance er bare forsvarlig når **hver prosess bruker en separat,
+  isolert `MOSAIC_USER_DATA_DIR`** — slik E2E-oppsettet gjør, ved at
+  `MOSAIC_ALLOW_MULTI_INSTANCE=1` alltid settes sammen med `MOSAIC_USER_DATA_DIR` mot en
+  scratch-profil. Flere prosesser mot **samme** userData-profil er **ikke støttet** og kan gi
+  samtidige writes til `vault.json`, boksfilen, `box-versions.json`, `box-txn.json` og
+  `vault-proposals.json`.
+- Dersom multi-instance mot en delt profil noen gang skal åpnes, må en fil-lås eller
+  tilsvarende serialisering innføres **før** — journalmodellen gir ikke i seg selv beskyttelse
+  mot to samtidige skrivere.
 - Renderer og agenter får aldri direkte filtilgang; alt går via IPC-laget og
   propose-only-flaten (D1–D5 uendret).
 
@@ -433,3 +454,92 @@ Uendret fra revisjon 3, nå med journal-arkitekturen som rammeverk:
 - **Atomicitet:** entry-mutasjon og versjonsskriving skjer innenfor én og samme
   transaksjon (§11.1) — revisjon 3-kravet «samme atomiske operasjon» er dermed realisert
   som J→V→C, ikke som to uavhengige filskriv.
+
+### 11.11 Versjonslogg: formatversjon, `lastSeq` og eager retention (D15–D17)
+
+Tre beslutninger presiserer hvordan `box-versions.json` skrives. De henger sammen: retention
+(D13) komprimerer loggen, og komprimering er bare trygt når revisjonsnummeret er persistent
+og filformatet er eksplisitt versjonert.
+
+#### Formatversjon
+
+`box-versions.json` bærer `formatVersion: 1` på toppnivå, ved siden av `boxId`:
+
+```json
+{ "kind": "version-log", "formatVersion": 1, "boxId": "…", "lastSeq": 42, "revisions": [ … ] }
+```
+
+Lesing validerer `formatVersion` før noe annet. Ukjent eller manglende verdi gir
+`corrupt`-tilstand med egen grunn (`unsupported formatVersion`), som blokkerer skriving etter
+§11.8 — ingen stille tolkning, ingen «beste forsøk»-parsing. Migrering skjer i én funksjon
+`migrateVersionLog(raw)`, som returnerer loggen i gjeldende format eller en feil, og kalles
+kun fra leseveien, aldri fra skriveveien. Det finnes ingen legacy-versjonslogg i v1 (§11.10),
+så migrering er i praksis strukturell validering: funksjonen finnes for at en fremtidig
+`formatVersion: 2` skal ha ett sted å bo.
+
+#### `lastSeq` — persistent, ikke utledet
+
+Dagens kode har allerede rekkefølgen som invariant, men den er *utledet av lengden*:
+
+- `versions.ts:94` — `seq` er «Next revision to hand out; equals `revisions.length + 1` by invariant».
+- `peekNextSeq` (`versions.ts:297–309`) returnerer `log.seq`, altså neste ledige nummer.
+- `append` (`versions.ts:424–435`) krever `input.seq === revisions.length + 1` og skriver
+  `seq: expected + 1`.
+
+Altså: før en append er `log.seq = lastUsed + 1`, det vil si `lastSeq = seq − 1`. Dette er
+verifisert mot koden, ikke antatt.
+
+Med retention er `revisions.length` ikke lenger et uttrykk for historikken: prunes det, faller
+lengden, og både `peekNextSeq` og kontiguitetssjekken i `append` ville dele ut nummer på nytt.
+Derfor:
+
+- `lastSeq` lagres eksplisitt i filen (format v1) og er autoritativ.
+- Neste revisjon = `lastSeq + 1`. Kontiguitetssjekken i `append` må sammenligne mot
+  `lastSeq + 1`, **ikke** `revisions.length + 1`. Dette er en nødvendig kodeendring i WP0.
+- `lastSeq` er monoton: den kan bare øke, også når retention eller sletting fjerner revisjoner.
+  En logg der `lastSeq` er mindre enn høyeste `revision.seq` i `revisions` er korrupt og
+  blokkerer skriving (§11.8).
+- Tombstones (D14) bruker samme teller: en tombstone får `lastSeq + 1` som global revisjon.
+
+#### Eager retention (D15)
+
+Retention (D13) håndheves **i samme atomiske transaksjon som skriver revisjonen**, altså i
+V-steget i J→V→C (§11.1), ikke som en egen opprydding i etterkant:
+
+1. Les loggen, valider `formatVersion` og `lastSeq`, bygg den nye revisjonen.
+2. Legg revisjonen til i listen og sett `lastSeq` til revisjonens nummer.
+3. Prune den resulterende listen etter D13: per `entryId` beholdes de 20 nyeste
+   snapshot-revisjonene pluss entryens *første* snapshot; tombstones røres ikke.
+4. Serialiser, sjekk `MAX_VERSIONS_BYTES` (§11.7) og skriv.
+
+Pruning skjer altså *etter* at den nye revisjonen er lagt til, men *innen* samme skriving. Det
+gir tre egenskaper:
+
+- Revisjonen som nettopp ble skrevet kan aldri prunes bort — den er den nyeste for sin entry.
+- «Entryens første snapshot» slås opp i listen etter innsetting, så regelen gjelder også når
+  entryen er ny.
+- Filen vokser aldri forbi retention-grensen i normal drift. `MAX_VERSIONS_BYTES` blir dermed
+  en sikring mot feil (korrupt tilstand, uventet mange entries), ikke en forventet tilstand —
+  og den kan ikke avvise en skriving som retention selv ville ha løst, fordi retention allerede
+  har kjørt.
+
+Pruning er selvhelende: en logg som av en eller annen grunn har flere enn 20 snapshots for en
+entry (eldre data, gjenoppretting fra backup) trimmes til D13-grensen ved neste skriving til
+boksen. Ingen egen «compact»-operasjon og ingen tidsstyrt jobb.
+
+Feiler prunningen, eller feiler `sealRecord`/skriving etter prunning, går hele transaksjonen
+tilbake etter §11.3 og den gamle loggen står uendret. Det finnes ingen mellomtilstand der
+revisjonen er skrevet men historikken er kuttet.
+
+#### Sletting (D16)
+
+Sletting av en entry legger til en tombstone (D14) og lar entryens eksisterende
+snapshot-revisjoner bli stående i v1. Det er ingen særskilt pruning ved sletting: historikken
+for en slettet entry er fortsatt lesbar til retention (D13) selv fjerner de eldste, og
+`lastContent` i tombstonen gjør den siste kjente tilstanden tilgjengelig uten å gå via
+snapshotene. Begrunnelsen er at sletting skal være reverserbar i v1, og at tombstonen alene
+ikke viser hva som ble slettet når brukeren angrer.
+
+Konsekvens for størrelse: en boks med mange slettinger beholder snapshots til retention tar
+dem. Det er akseptert i v1, og `MAX_VERSIONS_BYTES` (§11.7) er grensen som fanger det hvis det
+blir et problem.
