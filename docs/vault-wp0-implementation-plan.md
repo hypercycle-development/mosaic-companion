@@ -89,17 +89,31 @@ Branch: `feat/context-economy`.
   or foreign logs block writes for the box (R4); sealed format, no plaintext.
 
 ### Step 5 — Wire J→V→C→P→delete-J into the approved write flow
+
+> **Contract clarifications closed 2026-11-22; implementation NOT started.** The P3
+> commit-reference question and the R2 recovery model are pinned against design rev 4
+> below. No code, tests or Git state have been changed.
+
 - The five-phase transaction over the two shared files (§11.1): J (append journal) →
   V (write version record) → C (apply to box file via existing mutators) →
   P (mark proposal `applied` with commit reference) → delete J.
-- Recovery R1–R4 checked at write start (and at decide) before any rollback (§11.3).
+- Recovery R1–R4 checked at write start (and at decide) before any recovery action (§11.3).
+- **R2 is forward recovery — completion of the interrupted transaction (§11.3):** when a
+  journal record exists and C has not run, the candidate state is decrypted and validated
+  first — correct `boxId`, canonical form, digest matches (§11.6). Only after successful
+  verification is the interrupted transaction completed in phase order V → C → P →
+  delete J (J already exists). Verification failure ⇒ refuse and report `invalid`, keep
+  the journal for inspection; no plaintext fallback, no blind file copy, no silent repair.
+- **Seq alignment after R2 recovery:** since V has not run, `lastSeq` is untouched, so
+  re-running J→V mints the same `lastSeq + 1` and the box `revision` lands on that
+  same number — journal, version store and box stay aligned after recovery.
 - Write blocking on corrupt state: unreadable box file, version log or journal refuses
   all writes to that box — no partial fallback, no silent repair (§11.8).
 - All writes from the main process via `writeFileAtomic`; the decide path in
   `proposals.ts` is the only integration point in this step.
-- **Open clarification (resolve during Step 5):** the exact content of P's commit
-  reference (journal digest, version-record id, or both) is not enumerated by the
-  design; pin it before wiring the decide path.
+- **Resolved — P's commit reference (design rev 4, §11.4 P3):** at `applied` the
+  proposal record gets exactly `appliedAt`, `revision` (the new entry revision) and
+  the journal's `seq`. No journal digest or version-record id is added beyond P3.
 - Acceptance: a decide that succeeds end-to-end leaves journal empty, version record
   present, box updated, proposal `applied`; a crash between any two phases leaves a
   recoverable state per R1–R4.
