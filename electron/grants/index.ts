@@ -229,6 +229,25 @@ function readTargetEntry(value: unknown): TargetEntry | null {
 // =============================================================================
 
 /**
+ * A name no earlier set-aside is using.
+ *
+ * The timestamp is only to milliseconds, and two set-asides in one millisecond
+ * are reachable — a load that discards a file and a later one that discards its
+ * replacement. Both `rename` and `copyFile` overwrite silently, and each
+ * set-aside is the only copy of what it holds.
+ */
+function unusedAsidePath(): string {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const base = `${grantsPath}.${stamp}.set-aside`;
+  if (!fs.existsSync(base)) return base;
+  for (let n = 2; n < 100; n += 1) {
+    const candidate = `${base}.${n}`;
+    if (!fs.existsSync(candidate)) return candidate;
+  }
+  return `${base}.${crypto.randomBytes(4).toString("hex")}`;
+}
+
+/**
  * Preserve a file that could not be trusted, instead of overwriting it.
  *
  * `rename` when nothing in it will be used. `copy` when the readable entries
@@ -236,8 +255,7 @@ function readTargetEntry(value: unknown): TargetEntry | null {
  * every save: from then on this module is what would destroy the original.
  */
 function setAside(mode: "rename" | "copy", why: string): void {
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const aside = `${grantsPath}.${stamp}.set-aside`;
+  const aside = unusedAsidePath();
   try {
     if (mode === "rename") fs.renameSync(grantsPath, aside);
     else fs.copyFileSync(grantsPath, aside);
