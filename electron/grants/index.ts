@@ -1,49 +1,16 @@
 /**
- * The grant layer: one file, one in-memory object, one decision function.
+ * The grant layer: the authority for `folder` and `file` targets.
  *
- * This is the authority for `folder` and `file` targets and for nothing else.
- * Box access stays on the agent's record in `ai-agents.json`; bucket grants
- * stay on the reader's entry in `addon-state.json`. **One authority per target
- * type, not even transitionally** — the failure being avoided is two checks
- * disagreeing while the user is looking at whichever one is not enforced.
+ * Box access and bucket grants keep their own storage; nothing here reads or
+ * writes either.
  *
- * ## Three properties this module exists to hold
+ * `allows` reads the same array that `addGrant` and `revokeGrant` splice, which
+ * is what makes a revoke take effect on the next call. Keep it that way: a copy
+ * of a holder's grants, taken once and refreshed when that holder restarts,
+ * breaks revocation while passing every test written against the file.
  *
- * **The check and every mutation touch the same object.** `allows` reads the
- * same array that `addGrant` and `revokeGrant` splice, so a revoke is live on
- * the next call with no restart. The shape to avoid is a set of a holder's
- * authorisations built once when that holder starts and refreshed only when it
- * restarts: a revoke then reaches the file while the holder keeps going, and a
- * test suite that exercises the file stays green throughout. Do not introduce a
- * per-holder, per-session or per-activation copy in a module whose whole
- * purpose is revocation.
- *
- * **Nothing carries authority out of a check.** No handle, token, stream or
- * subscription. `allows` returns a decision about one operation and the caller
- * must ask again for the next one. A handle that outlives its check is a grant
- * that cannot be revoked.
- *
- * **Every refusal is `null`.** No grant, expired, over cap, denied, inert,
- * unknown holder, no such path: the same `null`, with the reason logged
- * main-side only. A distinct error for "it exists but you may not have it" is
- * an existence oracle. Settings still has to distinguish *inert* from *revoked*
- * for the user — that is a question about a grant it already knows about, not
- * about a request, so it does not go through this path.
- *
- * ## What this module does NOT do
- *
- * It never touches the filesystem on a request. Resolution, the boundary test,
- * the device test, the deny set and the witness check are the mediator's
- * (`notes/design/folder-mediator.md`); a grant existing is not a path being
- * safe, and a caller that consults this module alone has no containment.
- *
- * And it does not authenticate the holder. The `holder` in a check is whatever
- * the calling path supplies, and how strongly that is established differs by
- * caller: an add-on's identity is resolved main-process-side from the sender,
- * an agent's is supplied by the caller. **So a grant is a statement about what
- * will be served to a named holder, not a proof of who asked.** Anything built
- * on this needs to say which of the two it is relying on; main-side agent
- * identity is its own piece of work and is not here.
+ * Nothing here touches the filesystem on a request, and nothing here
+ * authenticates a holder. Both belong to the caller — see `allows`.
  */
 
 import { app } from "electron";
@@ -68,35 +35,21 @@ import type {
 
 export * from "./types";
 
-/**
- * Captured at module load, as every other store here does, so the test stub's
- * `userData` is in force before this module's body runs.
- *
- * Plain JSON, outside the secrets store, on purpose: losing the keychain must
- * not lose the policy. The cost is stated rather than hidden — a plain file is
- * editable by anything running as the user, so integrity, not secrecy, is what
- * this file needs and does not yet have.
- */
+/** Captured at module load, as the other stores here do. Plain JSON. */
 const grantsPath = path.join(app.getPath("userData"), "grants.json");
 
-/** Named in the union, accepted here. See `HolderType`. */
 const ACCEPTED_HOLDER_TYPES: ReadonlySet<HolderType> = new Set<HolderType>(["agent", "addon"]);
 
-/**
- * The verbs a filesystem grant may carry **this release**. The other four are
- * in the type and go through this same path; widening this set is the whole
- * change when a caller asks for one, and no caller has.
- */
+/** The verbs a filesystem grant may carry in this release. */
 const GRANTABLE_PATH_VERBS: ReadonlySet<Verb> = new Set<Verb>(["read"]);
 
 /** The live object. Every read and every mutation is against this one. */
 let file: GrantsFile = emptyFile();
 
 /**
- * False once we have found a `grants.json` we could not read *and* could not
- * set aside. While it is false every save is refused, because the alternative
- * is overwriting the only copy of the user's policy with a file derived from
- * having failed to read it.
+ * False once a `grants.json` has been found that could neither be read nor set
+ * aside. Every save is refused while it is false, so the unreadable file is not
+ * overwritten by one derived from having failed to read it.
  */
 let savable = true;
 
@@ -107,10 +60,7 @@ function emptyFile(): GrantsFile {
   return { schemaVersion: 1, grants: [], targets: [] };
 }
 
-/**
- * Refusal reasons are logged here and returned to nobody. Every caller-visible
- * refusal is `null`.
- */
+/** Reasons are logged and returned to nobody: every refusal is `null`. */
 function logRefusal(reason: string): void {
   console.warn(`[grants] refused: ${reason}`);
 }
@@ -120,15 +70,11 @@ function logRefusal(reason: string): void {
 // =============================================================================
 
 /**
- * Set a file we could not trust aside instead of deleting or overwriting it.
+ * Preserve a file that could not be trusted, instead of overwriting it.
  *
- * `rename` for a file that did not parse: we are not going to use any of it, so
- * move it out of the way and start clean. `copy` for a file that parsed but
- * held entries we dropped: we keep using the valid ones and will save over the
- * file, so the preserved copy is the only remaining record of what was dropped.
- *
- * A failure here is not cosmetic — it is the one condition that makes the store
- * unsavable, because after it we are the thing that would destroy the evidence.
+ * `rename` when nothing in it will be used. `copy` when the readable entries
+ * stay in use, since the next save is what drops the rest. A failure here sets
+ * `savable` false: from then on this module is what would destroy the original.
  */
 function setAside(mode: "rename" | "copy", why: string): void {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -171,9 +117,8 @@ function readScope(value: unknown): Scope {
 }
 
 /**
- * A stored record is only a record if every field a check depends on is there.
- * An entry missing its witness, its holder id or its verb is dropped rather
- * than defaulted: a default here would be an authorisation nobody granted.
+ * Returns null unless every field a check depends on is present. Nothing is
+ * defaulted — a defaulted witness would match whatever is at the path now.
  */
 function readGrant(value: unknown): Grant | null {
   if (!isPlainObject(value)) return null;
@@ -210,9 +155,8 @@ function readTargetEntry(value: unknown): TargetEntry | null {
 }
 
 /**
- * Load the policy. **A file we cannot read is no grants, never all grants.**
- *
- * Returns the live object so that callers can read it; they must not mutate it.
+ * Load the policy. A file that cannot be read yields no grants, never all
+ * grants. Returns the live object, which callers must not mutate.
  */
 export function loadGrants(): GrantsFile {
   savable = true;
@@ -302,19 +246,12 @@ export interface GrantInput {
 export type AddGrantResult = { success: true; grant: Grant } | { success: false; error: string };
 
 /**
- * Create a grant.
+ * Create a grant. Call it with a path read in the main process — a picker
+ * result, not a value forwarded from a renderer.
  *
- * **Main calls this with a path it read itself** — from the picker result, not
- * from a renderer payload. That rule cannot be enforced from inside this
- * function, which is why it is stated here and belongs at the IPC boundary. It
- * is the same rule the add-on installer already states for permissions:
- * persisting a list that arrived from a renderer verbatim is how a grant ends
- * up being written by the party it is meant to bind.
- *
- * Two things this *does* enforce whoever calls it. The stored path is the one
- * the filesystem returned, not the one it was handed — otherwise the mediator's
- * boundary test compares against a string the kernel never agreed to. And the
- * witness is read here from that resolved path, so no caller can supply one.
+ * Two things it enforces whatever the caller does: the stored path is the one
+ * the filesystem returned rather than the one passed in, and the witness is
+ * read here from that resolved path, so no caller supplies one.
  */
 export function addGrant(input: GrantInput): AddGrantResult {
   const { holder, verb, target } = input;
@@ -373,9 +310,8 @@ export function addGrant(input: GrantInput): AddGrantResult {
       g.target.path === realPath,
   );
   if (existing) {
-    // Refused rather than returned, because handing back a different record's
-    // id would hide a scope difference between the two. The caller showing a
-    // grant dialog should be showing the existing grant.
+    // Refused rather than returned: the two scopes may differ, and returning
+    // the existing id would hide that.
     return { success: false, error: `That holder already has this grant (${existing.id})` };
   }
 
@@ -395,8 +331,7 @@ export function addGrant(input: GrantInput): AddGrantResult {
   file.grants.push(grant);
   const saved = saveGrants();
   if (!saved.success) {
-    // Memory and file must not disagree in the direction of allowing something
-    // that was never written down.
+    // Do not serve a grant that was never written down.
     file.grants.pop();
     return { success: false, error: `The grant was not saved (${saved.error})` };
   }
@@ -412,12 +347,12 @@ export interface RevokeResult {
 }
 
 /**
- * Revoke by id. In force on the very next call, by construction — the array
- * this splices is the array `allows` reads.
+ * Revoke by id. In force on the next call, since this splices the array
+ * `allows` reads.
  *
- * The two results are reported separately on purpose. A failed save leaves the
- * holder refused now and granted again after a restart, which is a real state
- * the user has to be told about rather than a detail to collapse into `false`.
+ * `revoked` and `persisted` are separate because a failed save leaves the
+ * holder refused now and granted again after a restart, which the caller has to
+ * be able to tell the user.
  */
 export function revokeGrant(id: string): RevokeResult {
   const index = file.grants.findIndex((g) => g.id === id);
@@ -446,13 +381,8 @@ export function revokeGrant(id: string): RevokeResult {
 }
 
 /**
- * Notified after a grant leaves the live object.
- *
- * The holder-facing `grant:revoked` event is wired on top of this rather than
- * emitted from here, because reaching an add-on means the webviews map and
- * reaching an agent means a channel that does not exist yet. What matters at
- * this level is that nothing *has* to be notified for the revocation to be in
- * force: the check already refuses.
+ * Notified after a grant leaves the live object. A listener is a courtesy, not
+ * part of enforcement — the check already refuses whether or not one runs.
  */
 export function onGrantRevoked(listener: RevokedListener): void {
   revokedListeners.push(listener);
@@ -464,10 +394,10 @@ export function listGrants(holder?: Holder): Grant[] {
   return file.grants.filter((g) => g.holder.type === holder.type && g.holder.id === holder.id);
 }
 
-/** For the Settings distinction M8 requires: a grant whose target has moved. */
+/** False when the target has been moved or replaced, which makes it inert. */
 export function witnessMatches(stored: Witness, current: Witness): boolean {
-  // Written as "nothing differs" rather than "ino is equal" because `ino` is 0
-  // on exFAT and FAT under Windows, where an equality test passes trivially.
+  // Both fields, not `ino` alone: `ino` is 0 on exFAT and FAT under Windows,
+  // where an equality test on it passes trivially.
   return stored.dev === current.dev && stored.ino === current.ino;
 }
 
@@ -479,17 +409,16 @@ function isPathTarget(target: Grant["target"]): target is PathTarget {
   return target.type === "folder" || target.type === "file";
 }
 
-/** V1: no verb implies another, with one exception — `mutate` satisfies `append`. */
+/** No verb implies another, with one exception: `mutate` satisfies `append`. */
 function verbSatisfies(granted: Verb, requested: Verb): boolean {
   if (granted === requested) return true;
   return granted === "mutate" && requested === "append";
 }
 
 /**
- * Exact comparison on what the filesystem returned. **Never case-folded**:
- * folding both sides merges distinct paths on a case-sensitive volume, and not
- * folding is safe here because both sides come from `realpathSync.native`,
- * which returns on-disk casing.
+ * Never case-folded: folding merges distinct paths on a case-sensitive volume.
+ * Safe because both sides come from `realpathSync.native`, which returns
+ * on-disk casing.
  */
 function within(root: string, candidate: string): boolean {
   if (candidate === root) return true;
@@ -500,10 +429,9 @@ function within(root: string, candidate: string): boolean {
  * The tighter of the two, field by field: minimum for the caps, intersection
  * for `extensions`, later `from` and earlier `until`.
  *
- * `includeHidden` is not a minimum and is written out rather than folded into
- * the loop: on a grant it is permission to see dot entries, on a target it is a
- * ceiling. So the answer is "the grant allows it and the target does not forbid
- * it", and an absent target value is not a refusal.
+ * `includeHidden` is not a minimum, which is why it is written out separately:
+ * on a grant it is permission, on a target a ceiling, so the test is "granted
+ * and not forbidden" and an absent target value is not a refusal.
  */
 function tighter(grant: Scope, target?: Scope): Scope {
   if (!target) return { ...grant };
@@ -540,24 +468,20 @@ function inWindow(scope: Scope, now: number): boolean {
 }
 
 /**
- * **Does this holder hold a grant that is in force for this operation?**
+ * Does this holder have a grant in force for this operation? Returns the grant
+ * and the scope to enforce, or `null` for every kind of refusal.
  *
- * Runs first in every handler, before any filesystem call, against the live
- * array. Cost is a scan of tens of records — cheaper than the shipped box check,
- * which re-reads and parses `ai-agents.json` on every call.
+ * Called before any filesystem call, and it makes none itself: the caller is
+ * responsible for the boundary, the deny set and the witness, and for
+ * establishing that the holder is who it says it is.
  *
- * `chain` is a list because authority has to be able to shrink along one: every
- * holder in a chain needs the grant, and every adjacent pair needs an `invoke`
- * edge. Checking only the last link is the confused deputy — an agent with no
- * folder grant reading through a server that has one. **This release enforces a
- * single link** and refuses anything longer, because the only way to produce
- * one today is a Mosaic bug rather than a holder's call.
+ * `chain` is a list so that authority can narrow along one — each holder needs
+ * the grant and each adjacent pair an `invoke` edge. A single link is served
+ * here; anything longer is refused.
  *
- * `delta` is the byte count a write would add, for `maxBytes`. It is in the
- * signature and unconsulted while `read` is the only grantable verb: the root's
- * size after a write is something only the mediator can compute.
- *
- * Returns the grant plus the scope the caller must then enforce, or `null`.
+ * `delta` is the byte count a write would add, for `maxBytes`. Unconsulted
+ * while `read` is the only grantable verb, since only the caller can size the
+ * root after a write.
  */
 export function allows(
   chain: Holder[],
@@ -598,10 +522,8 @@ export function allows(
     return null;
   }
 
-  // Two grants can cover one path when their roots nest. The most specific one
-  // wins: it is the narrowest statement the user made about that subtree, and
-  // the alternative — the union of both scopes — would let a broad old grant
-  // widen a deliberately tight new one. Recorded as a pick, not a given.
+  // Nested roots can both cover one path. The most specific wins, so a broad
+  // older grant cannot widen a narrower newer one.
   matches.sort((a, b) => (b.target as PathTarget).path.length - (a.target as PathTarget).path.length);
   const grant = matches[0];
   const targetPath = (grant.target as PathTarget).path;
@@ -616,10 +538,7 @@ export function allows(
   return { grant, scope };
 }
 
-/**
- * Test seam. Resets the live object and the savable flag without touching the
- * file, so a test can start from a known state in the same process.
- */
+/** Test seam: reset the live object without touching the file. */
 export function resetGrantsForTest(): void {
   file = emptyFile();
   savable = true;
