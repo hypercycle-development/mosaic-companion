@@ -181,6 +181,8 @@ export interface Mediated {
   real: string;
   /** What was seen at resolution; the open is matched against it. */
   seen: { dev: number; ino: number };
+  /** Size at resolution, so a caller can decide before reading. 0 for a folder. */
+  size: number;
   grantId: string;
   scope: Scope;
   /** Credential-shaped names this grant may read, from the target's ceilings. */
@@ -289,6 +291,7 @@ export function mediate(chain: Holder[], verb: Verb, requested: string): Mediate
   return {
     real,
     seen: { dev: leafStat.dev, ino: leafStat.ino },
+    size: leafStat.isFile() ? leafStat.size : 0,
     grantId: decision.grant.id,
     scope: decision.scope,
     allowNames,
