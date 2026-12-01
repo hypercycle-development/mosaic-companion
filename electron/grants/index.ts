@@ -11,6 +11,11 @@
  *
  * Nothing here touches the filesystem on a request, and nothing here
  * authenticates a holder. Both belong to the caller — see `allows`.
+ *
+ * Every field of a scope narrows, so a field that cannot be read is not
+ * dropped: dropping it would be the widest possible default. A grant with an
+ * unreadable scope is refused when offered and dropped when loaded, and a
+ * policy file whose per-target ceilings cannot be read is not used at all.
  */
 
 import { app } from "electron";
@@ -40,6 +45,16 @@ const grantsPath = path.join(app.getPath("userData"), "grants.json");
 
 const ACCEPTED_HOLDER_TYPES: ReadonlySet<HolderType> = new Set<HolderType>(["agent", "addon"]);
 
+/** The whole vocabulary. A verb outside it is not a verb. */
+const VERBS: ReadonlySet<string> = new Set<Verb>([
+  "read",
+  "create",
+  "append",
+  "mutate",
+  "delete",
+  "invoke",
+]);
+
 /** The verbs a filesystem grant may carry in this release. */
 const GRANTABLE_PATH_VERBS: ReadonlySet<Verb> = new Set<Verb>(["read"]);
 
@@ -47,11 +62,17 @@ const GRANTABLE_PATH_VERBS: ReadonlySet<Verb> = new Set<Verb>(["read"]);
 let file: GrantsFile = emptyFile();
 
 /**
- * False once a `grants.json` has been found that could neither be read nor set
- * aside. Every save is refused while it is false, so the unreadable file is not
- * overwritten by one derived from having failed to read it.
+ * Until the policy has been read, this module does not know what the user has
+ * granted — so it must not write a file derived from not knowing. Saving is
+ * refused until `loadGrants` has run, whatever it found.
  */
-let savable = true;
+let loaded = false;
+
+/**
+ * Non-null once the policy file has been found in a state this module must not
+ * overwrite. It is the reason, shown to whoever tried to save.
+ */
+let saveRefusal: string | null = null;
 
 type RevokedListener = (grant: Grant) => void;
 const revokedListeners: RevokedListener[] = [];
@@ -65,16 +86,154 @@ function logRefusal(reason: string): void {
   console.warn(`[grants] refused: ${reason}`);
 }
 
+/**
+ * Records are frozen before they enter the live array, so a record handed to a
+ * caller by `allows` or `listGrants` cannot be edited into a wider one.
+ */
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object") {
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+    Object.freeze(value);
+  }
+  return value;
+}
+
 // =============================================================================
-// Load
+// Reading stored values
+// =============================================================================
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** A byte count: a whole number of bytes, or nothing. `NaN` is nothing. */
+function readByteCount(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return null;
+  return value;
+}
+
+/** A time: a string the clock can actually be compared against. */
+function readTime(value: unknown): string | null {
+  if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) return null;
+  return value;
+}
+
+/**
+ * Compared case-insensitively and without a leading dot, so `.MD` and `md` are
+ * the same allow-list entry rather than two that fail to intersect.
+ */
+function normaliseExtension(value: string): string {
+  return value.replace(/^\.+/, "").toLowerCase();
+}
+
+function readWitness(value: unknown): Witness | null {
+  if (!isPlainObject(value)) return null;
+  if (!Number.isInteger(value.dev) || !Number.isInteger(value.ino)) return null;
+  return { dev: value.dev as number, ino: value.ino as number };
+}
+
+/**
+ * A scope, or the name of the first field that could not be read.
+ *
+ * A present-but-unreadable field is never omitted. Every field here narrows
+ * something, so omitting one grants more than was asked for.
+ */
+function parseScope(value: unknown): { scope: Scope } | { field: string } {
+  if (value === undefined || value === null) return { scope: {} };
+  if (!isPlainObject(value)) return { field: "scope" };
+  const scope: Scope = {};
+
+  for (const field of ["maxFileBytes", "maxBytes"] as const) {
+    if (value[field] === undefined) continue;
+    const count = readByteCount(value[field]);
+    if (count === null) return { field };
+    scope[field] = count;
+  }
+
+  for (const field of ["from", "until"] as const) {
+    if (value[field] === undefined) continue;
+    const time = readTime(value[field]);
+    if (time === null) return { field };
+    scope[field] = time;
+  }
+
+  if (value.extensions !== undefined) {
+    if (!Array.isArray(value.extensions)) return { field: "extensions" };
+    const extensions: string[] = [];
+    for (const entry of value.extensions) {
+      if (typeof entry !== "string" || !entry.trim()) return { field: "extensions" };
+      extensions.push(normaliseExtension(entry));
+    }
+    scope.extensions = extensions;
+  }
+
+  if (value.includeHidden !== undefined) {
+    if (typeof value.includeHidden !== "boolean") return { field: "includeHidden" };
+    scope.includeHidden = value.includeHidden;
+  }
+
+  return { scope };
+}
+
+/**
+ * Returns null unless every field a check depends on is present and readable.
+ * Nothing is defaulted — a defaulted witness would match whatever is at the
+ * path now, and a defaulted scope would be no scope at all.
+ */
+function readGrant(value: unknown): Grant | null {
+  if (!isPlainObject(value)) return null;
+  const { id, holder, verb, target, grantedAt } = value;
+  if (typeof id !== "string" || !id) return null;
+  if (typeof grantedAt !== "string" || !grantedAt) return null;
+  if (!isPlainObject(holder) || typeof holder.id !== "string" || !holder.id) return null;
+  if (typeof holder.type !== "string") return null;
+  if (typeof verb !== "string" || !VERBS.has(verb)) return null;
+  if (!isPlainObject(target)) return null;
+  if (target.type !== "folder" && target.type !== "file") return null;
+  if (typeof target.path !== "string" || !path.isAbsolute(target.path)) return null;
+  const witness = readWitness(target.witness);
+  if (!witness) return null;
+  const scope = parseScope(value.scope);
+  if ("field" in scope) return null;
+  return {
+    id,
+    holder: { type: holder.type as HolderType, id: holder.id },
+    verb: verb as Verb,
+    target: { type: target.type, path: target.path, witness },
+    scope: scope.scope,
+    grantedAt,
+  };
+}
+
+function readTargetEntry(value: unknown): TargetEntry | null {
+  if (!isPlainObject(value)) return null;
+  if (value.type !== "folder" && value.type !== "file") return null;
+  if (typeof value.path !== "string" || !path.isAbsolute(value.path)) return null;
+  const scope = parseScope(value.scope);
+  if ("field" in scope) return null;
+  const entry: TargetEntry = { type: value.type, path: value.path, scope: scope.scope };
+  if (value.allowNames !== undefined) {
+    if (!Array.isArray(value.allowNames)) return null;
+    for (const name of value.allowNames) {
+      if (typeof name !== "string" || !name.trim()) return null;
+    }
+    entry.allowNames = value.allowNames as string[];
+  }
+  return entry;
+}
+
+// =============================================================================
+// Load and save
 // =============================================================================
 
 /**
  * Preserve a file that could not be trusted, instead of overwriting it.
  *
  * `rename` when nothing in it will be used. `copy` when the readable entries
- * stay in use, since the next save is what drops the rest. A failure here sets
- * `savable` false: from then on this module is what would destroy the original.
+ * stay in use, since the next save is what drops the rest. A failure here stops
+ * every save: from then on this module is what would destroy the original.
  */
 function setAside(mode: "rename" | "copy", why: string): void {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -84,97 +243,47 @@ function setAside(mode: "rename" | "copy", why: string): void {
     else fs.copyFileSync(grantsPath, aside);
     console.error(`[grants] ${why}; original kept at ${aside}`);
   } catch (error) {
-    savable = false;
-    console.error(
-      `[grants] ${why}, and it could not be set aside (${getErrorMessage(error)}). ` +
-        `Refusing every save until this is resolved by hand, so the file is not overwritten.`,
-    );
+    saveRefusal =
+      `grants.json could not be used and could not be set aside ` +
+      `(${getErrorMessage(error)}). Move it aside by hand to start a new policy.`;
+    console.error(`[grants] ${why}, and it could not be set aside; refusing every save`);
   }
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function readWitness(value: unknown): Witness | null {
-  if (!isPlainObject(value)) return null;
-  if (typeof value.dev !== "number" || typeof value.ino !== "number") return null;
-  return { dev: value.dev, ino: value.ino };
-}
-
-function readScope(value: unknown): Scope {
-  if (!isPlainObject(value)) return {};
-  const scope: Scope = {};
-  if (typeof value.maxFileBytes === "number") scope.maxFileBytes = value.maxFileBytes;
-  if (typeof value.maxBytes === "number") scope.maxBytes = value.maxBytes;
-  if (Array.isArray(value.extensions)) {
-    scope.extensions = value.extensions.filter((e): e is string => typeof e === "string");
-  }
-  if (typeof value.includeHidden === "boolean") scope.includeHidden = value.includeHidden;
-  if (typeof value.from === "string") scope.from = value.from;
-  if (typeof value.until === "string") scope.until = value.until;
-  return scope;
+export interface LoadResult {
+  grants: number;
+  targets: number;
+  /** True when the file was unusable, whatever happened to it. */
+  discarded: boolean;
 }
 
 /**
- * Returns null unless every field a check depends on is present. Nothing is
- * defaulted — a defaulted witness would match whatever is at the path now.
+ * Load the policy. A file that cannot be used yields no grants, never all
+ * grants, and is never overwritten by the save that follows.
+ *
+ * Call this before anything else in this module: saving is refused until it has
+ * run, so that a forgotten load cannot replace the user's policy with an empty
+ * one.
  */
-function readGrant(value: unknown): Grant | null {
-  if (!isPlainObject(value)) return null;
-  const { id, holder, verb, target, grantedAt } = value;
-  if (typeof id !== "string" || !id) return null;
-  if (typeof grantedAt !== "string" || !grantedAt) return null;
-  if (!isPlainObject(holder) || typeof holder.id !== "string" || !holder.id) return null;
-  if (typeof holder.type !== "string") return null;
-  if (typeof verb !== "string") return null;
-  if (!isPlainObject(target)) return null;
-  if (target.type !== "folder" && target.type !== "file") return null;
-  if (typeof target.path !== "string" || !path.isAbsolute(target.path)) return null;
-  const witness = readWitness(target.witness);
-  if (!witness) return null;
-  return {
-    id,
-    holder: { type: holder.type as HolderType, id: holder.id },
-    verb: verb as Verb,
-    target: { type: target.type, path: target.path, witness },
-    scope: readScope(value.scope),
-    grantedAt,
-  };
-}
-
-function readTargetEntry(value: unknown): TargetEntry | null {
-  if (!isPlainObject(value)) return null;
-  if (value.type !== "folder" && value.type !== "file") return null;
-  if (typeof value.path !== "string" || !path.isAbsolute(value.path)) return null;
-  const entry: TargetEntry = { type: value.type, path: value.path, scope: readScope(value.scope) };
-  if (Array.isArray(value.allowNames)) {
-    entry.allowNames = value.allowNames.filter((n): n is string => typeof n === "string");
-  }
-  return entry;
-}
-
-/**
- * Load the policy. A file that cannot be read yields no grants, never all
- * grants. Returns the live object, which callers must not mutate.
- */
-export function loadGrants(): GrantsFile {
-  savable = true;
+export function loadGrants(): LoadResult {
   file = emptyFile();
+  loaded = true;
+  saveRefusal = null;
 
   let raw: string;
   try {
-    if (!fs.existsSync(grantsPath)) return file;
     raw = fs.readFileSync(grantsPath, "utf8");
   } catch (error) {
-    // Unreadable is not the same as malformed: there is nothing to set aside
-    // because we may simply lack permission. Refuse to save over it.
-    savable = false;
-    console.error(
-      `[grants] grants.json could not be read (${getErrorMessage(error)}). ` +
-        `Treating it as no grants and refusing every save, so it is not overwritten.`,
-    );
-    return file;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { grants: 0, targets: 0, discarded: false };
+    }
+    // Unreadable is not malformed — there may be nothing wrong with the file
+    // and no reason to move it. Refuse to write over it.
+    saveRefusal =
+      `grants.json could not be read (${getErrorMessage(error)}). ` +
+      `Refusing every save so that it is not overwritten.`;
+    console.error(`[grants] ${saveRefusal}`);
+    return { grants: 0, targets: 0, discarded: true };
   }
 
   let parsed: unknown;
@@ -182,48 +291,61 @@ export function loadGrants(): GrantsFile {
     parsed = JSON.parse(raw);
   } catch (error) {
     setAside("rename", `grants.json did not parse (${getErrorMessage(error)})`);
-    return file;
+    return { grants: 0, targets: 0, discarded: true };
   }
 
   if (!isPlainObject(parsed) || !Array.isArray(parsed.grants)) {
     setAside("rename", "grants.json has no grants array");
-    return file;
+    return { grants: 0, targets: 0, discarded: true };
+  }
+  if (parsed.schemaVersion !== 1) {
+    setAside("rename", `grants.json is schema version ${JSON.stringify(parsed.schemaVersion)}, not 1`);
+    return { grants: 0, targets: 0, discarded: true };
+  }
+
+  // Target entries are ceilings, so the rule for grants is inverted here:
+  // dropping one widens a grant. A file with a ceiling that cannot be read is
+  // not a file to use part of.
+  const targets: TargetEntry[] = [];
+  if (parsed.targets !== undefined) {
+    if (!Array.isArray(parsed.targets)) {
+      setAside("rename", "grants.json has a targets field that is not an array");
+      return { grants: 0, targets: 0, discarded: true };
+    }
+    for (const entry of parsed.targets) {
+      const target = readTargetEntry(entry);
+      if (!target) {
+        setAside("rename", "grants.json holds a per-target ceiling that could not be read");
+        return { grants: 0, targets: 0, discarded: true };
+      }
+      targets.push(deepFreeze(target));
+    }
   }
 
   const grants: Grant[] = [];
   let dropped = 0;
   for (const entry of parsed.grants) {
     const grant = readGrant(entry);
-    if (grant) grants.push(grant);
+    if (grant) grants.push(deepFreeze(grant));
     else dropped += 1;
   }
 
-  const targets: TargetEntry[] = [];
-  if (Array.isArray(parsed.targets)) {
-    for (const entry of parsed.targets) {
-      const target = readTargetEntry(entry);
-      if (target) targets.push(target);
-      else dropped += 1;
-    }
-  }
-
   if (dropped > 0) {
-    setAside("copy", `grants.json held ${dropped} entr${dropped === 1 ? "y" : "ies"} that could not be read`);
+    setAside("copy", `grants.json held ${dropped} grant${dropped === 1 ? "" : "s"} that could not be read`);
   }
 
   file = { schemaVersion: 1, grants, targets };
-  return file;
+  return { grants: grants.length, targets: targets.length, discarded: false };
 }
 
 function saveGrants(): { success: boolean; error?: string } {
-  if (!savable) {
+  if (!loaded) {
     return {
       success: false,
-      error:
-        "grants.json could not be read and could not be set aside; refusing to overwrite it. " +
-        "Move the file aside by hand to start a new policy.",
+      error: "The policy has not been loaded yet; refusing to save over whatever is on disk.",
     };
   }
+  if (saveRefusal) return { success: false, error: saveRefusal };
   try {
     writeFileAtomic(grantsPath, JSON.stringify(file, null, 2));
     return { success: true };
@@ -284,6 +406,13 @@ export function addGrant(input: GrantInput): AddGrantResult {
     return { success: false, error: "A grant target path must be absolute" };
   }
 
+  const scope = parseScope(input.scope);
+  if ("field" in scope) {
+    // Refused rather than dropped: every scope field narrows, so ignoring one
+    // would hand back a wider grant than was asked for and report success.
+    return { success: false, error: `The scope's ${scope.field} could not be read` };
+  }
+
   let realPath: string;
   let stat: fs.Stats;
   try {
@@ -315,7 +444,7 @@ export function addGrant(input: GrantInput): AddGrantResult {
     return { success: false, error: `That holder already has this grant (${existing.id})` };
   }
 
-  const grant: Grant = {
+  const grant: Grant = deepFreeze({
     id: `g_${crypto.randomBytes(9).toString("hex")}`,
     holder: { type: holder.type, id: holder.id },
     verb,
@@ -324,9 +453,9 @@ export function addGrant(input: GrantInput): AddGrantResult {
       path: realPath,
       witness: { dev: stat.dev, ino: stat.ino },
     },
-    scope: input.scope ? readScope(input.scope) : {},
+    scope: scope.scope,
     grantedAt: new Date().toISOString(),
-  };
+  });
 
   file.grants.push(grant);
   const saved = saveGrants();
@@ -361,15 +490,9 @@ export function revokeGrant(id: string): RevokeResult {
   const [grant] = file.grants.splice(index, 1);
   const saved = saveGrants();
 
-  for (const listener of revokedListeners) {
-    try {
-      listener(grant);
-    } catch (error) {
-      console.error(`[grants] a grant:revoked listener threw: ${getErrorMessage(error)}`);
-    }
-  }
-
-  return saved.success
+  // Built before the listeners run: one that revokes something else of its own
+  // would otherwise change what this call reports about its own save.
+  const result: RevokeResult = saved.success
     ? { revoked: true, persisted: true }
     : {
         revoked: true,
@@ -378,6 +501,16 @@ export function revokeGrant(id: string): RevokeResult {
           `The grant is revoked for this session but the change was not saved ` +
           `(${saved.error}); it will be back after a restart.`,
       };
+
+  for (const listener of revokedListeners) {
+    try {
+      listener(grant);
+    } catch (error) {
+      console.error(`[grants] a grant:revoked listener threw: ${getErrorMessage(error)}`);
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -388,7 +521,7 @@ export function onGrantRevoked(listener: RevokedListener): void {
   revokedListeners.push(listener);
 }
 
-/** Display only. The array is a copy; the records in it are live. */
+/** Display only. The records are frozen; the array is a copy. */
 export function listGrants(holder?: Holder): Grant[] {
   if (!holder) return [...file.grants];
   return file.grants.filter((g) => g.holder.type === holder.type && g.holder.id === holder.id);
@@ -410,7 +543,7 @@ function isPathTarget(target: Grant["target"]): target is PathTarget {
 }
 
 /** No verb implies another, with one exception: `mutate` satisfies `append`. */
-function verbSatisfies(granted: Verb, requested: Verb): boolean {
+export function verbSatisfies(granted: Verb, requested: Verb): boolean {
   if (granted === requested) return true;
   return granted === "mutate" && requested === "append";
 }
@@ -426,44 +559,67 @@ function within(root: string, candidate: string): boolean {
 }
 
 /**
- * The tighter of the two, field by field: minimum for the caps, intersection
- * for `extensions`, later `from` and earlier `until`.
+ * The tighter of the grant's scope and every per-target ceiling on that exact
+ * path: minimum for the caps, intersection for `extensions`, latest `from` and
+ * earliest `until`.
+ *
+ * Times are compared as instants, not as strings — two ISO strings in different
+ * offsets order lexically the wrong way round.
  *
  * `includeHidden` is not a minimum, which is why it is written out separately:
- * on a grant it is permission, on a target a ceiling, so the test is "granted
- * and not forbidden" and an absent target value is not a refusal.
+ * on a grant it is permission, on a ceiling a veto, so the test is "granted and
+ * not forbidden" and an absent ceiling value is not a refusal.
  */
-function tighter(grant: Scope, target?: Scope): Scope {
-  if (!target) return { ...grant };
+function tighter(grant: Scope, entries: TargetEntry[]): { scope: Scope; allowNames?: string[] } {
   const merged: Scope = { ...grant };
+  if (grant.extensions) merged.extensions = [...grant.extensions];
+  const allowNames = new Set<string>();
 
-  const minOf = (a?: number, b?: number): number | undefined => {
-    if (typeof a === "number" && typeof b === "number") return Math.min(a, b);
-    return typeof a === "number" ? a : b;
-  };
-  merged.maxFileBytes = minOf(grant.maxFileBytes, target.maxFileBytes);
-  merged.maxBytes = minOf(grant.maxBytes, target.maxBytes);
-  if (merged.maxFileBytes === undefined) delete merged.maxFileBytes;
-  if (merged.maxBytes === undefined) delete merged.maxBytes;
+  for (const entry of entries) {
+    for (const name of entry.allowNames ?? []) allowNames.add(name);
+    const ceiling = entry.scope;
+    if (!ceiling) continue;
 
-  if (grant.extensions && target.extensions) {
-    const allowed = new Set(target.extensions.map((e) => e.toLowerCase()));
-    merged.extensions = grant.extensions.filter((e) => allowed.has(e.toLowerCase()));
-  } else if (target.extensions) {
-    merged.extensions = [...target.extensions];
+    for (const field of ["maxFileBytes", "maxBytes"] as const) {
+      const limit = ceiling[field];
+      if (limit === undefined) continue;
+      const current = merged[field];
+      merged[field] = current === undefined ? limit : Math.min(current, limit);
+    }
+
+    if (ceiling.extensions) {
+      const allowed = new Set(ceiling.extensions);
+      merged.extensions = merged.extensions
+        ? merged.extensions.filter((e) => allowed.has(e))
+        : [...ceiling.extensions];
+    }
+
+    if (ceiling.includeHidden === false) merged.includeHidden = false;
+
+    if (ceiling.from && (!merged.from || Date.parse(ceiling.from) > Date.parse(merged.from))) {
+      merged.from = ceiling.from;
+    }
+    if (ceiling.until && (!merged.until || Date.parse(ceiling.until) < Date.parse(merged.until))) {
+      merged.until = ceiling.until;
+    }
   }
 
-  merged.includeHidden = grant.includeHidden === true && target.includeHidden !== false;
-
-  if (target.from && (!grant.from || target.from > grant.from)) merged.from = target.from;
-  if (target.until && (!grant.until || target.until < grant.until)) merged.until = target.until;
-
-  return merged;
+  merged.includeHidden = merged.includeHidden === true;
+  return allowNames.size > 0
+    ? { scope: merged, allowNames: [...allowNames] }
+    : { scope: merged };
 }
 
+/** A window with a time that cannot be compared is a window that has closed. */
 function inWindow(scope: Scope, now: number): boolean {
-  if (scope.from && now < Date.parse(scope.from)) return false;
-  if (scope.until && now > Date.parse(scope.until)) return false;
+  if (scope.from !== undefined) {
+    const from = Date.parse(scope.from);
+    if (!Number.isFinite(from) || now < from) return false;
+  }
+  if (scope.until !== undefined) {
+    const until = Date.parse(scope.until);
+    if (!Number.isFinite(until) || now > until) return false;
+  }
   return true;
 }
 
@@ -503,13 +659,20 @@ export function allows(
     logRefusal(`holder type "${holder?.type}" cannot hold a grant`);
     return null;
   }
-  if (!request || request.kind !== "path" || !path.isAbsolute(request.realPath)) {
-    logRefusal("request is not an absolute resolved path");
+  if (!request || request.kind !== "path" || typeof request.realPath !== "string") {
+    logRefusal("request is not a path");
+    return null;
+  }
+  if (!path.isAbsolute(request.realPath)) {
+    logRefusal("request path is not absolute");
     return null;
   }
 
   const matches = file.grants.filter((grant) => {
     if (grant.holder.type !== holder.type || grant.holder.id !== holder.id) return false;
+    // Gated here as well as at `addGrant`: a verb no code path can grant is a
+    // verb no stored record may be served for either.
+    if (!GRANTABLE_PATH_VERBS.has(grant.verb)) return false;
     if (!verbSatisfies(grant.verb, verb)) return false;
     if (!isPathTarget(grant.target)) return false;
     return grant.target.type === "folder"
@@ -527,20 +690,21 @@ export function allows(
   matches.sort((a, b) => (b.target as PathTarget).path.length - (a.target as PathTarget).path.length);
   const grant = matches[0];
   const targetPath = (grant.target as PathTarget).path;
-  const entry = file.targets.find((t) => t.path === targetPath && t.type === grant.target.type);
-  const scope = tighter(grant.scope, entry?.scope);
+  const entries = file.targets.filter((t) => t.path === targetPath && t.type === grant.target.type);
+  const { scope, allowNames } = tighter(grant.scope, entries);
 
   if (!inWindow(scope, now)) {
     logRefusal(`grant ${grant.id} is outside its window`);
     return null;
   }
 
-  return { grant, scope };
+  return deepFreeze(allowNames ? { grant, scope, allowNames } : { grant, scope });
 }
 
-/** Test seam: reset the live object without touching the file. */
+/** Test seam: forget the policy, including that it was ever loaded. */
 export function resetGrantsForTest(): void {
   file = emptyFile();
-  savable = true;
+  loaded = false;
+  saveRefusal = null;
   revokedListeners.length = 0;
 }

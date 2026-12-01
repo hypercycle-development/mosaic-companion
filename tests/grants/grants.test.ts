@@ -6,14 +6,15 @@
  *     --alias:electron=./tests/stubs/electron.ts \
  *     --outfile=dist/grants.test.cjs && node dist/grants.test.cjs
  *
- * Three groups of case carry this file. **The refusals**, because a grant layer
- * whose happy path works and whose boundary leaks is worse than nothing. **The
- * revocation**, because being live without a restart is the property the whole
- * single-object design exists for, and a copy-per-holder design fails it while
- * passing every test written against the file. And **the malformed file**,
- * because the damaging
- * failure there is silent: an unreadable policy must never load as permission,
- * and must never be overwritten by the save that follows it.
+ * Four groups of case carry this file. **The refusals**, because a layer whose
+ * happy path works and whose boundary leaks is worse than nothing. **The
+ * widenings**, because every scope field narrows something, so a field that is
+ * quietly dropped is an authorisation nobody granted. **The revocation**,
+ * because being live without a restart is what the single-object design exists
+ * for, and a copy-per-holder design fails it while passing every test written
+ * against the file. And **the malformed file**, because the damaging failure
+ * there is silent: an unusable policy must never load as permission, and must
+ * never be overwritten by the save that follows it.
  */
 
 import assert from "assert";
@@ -29,9 +30,11 @@ import {
   onGrantRevoked,
   resetGrantsForTest,
   revokeGrant,
+  verbSatisfies,
   witnessMatches,
   type Grant,
   type Holder,
+  type PathTarget,
 } from "../../electron/grants";
 
 let passed = 0;
@@ -59,8 +62,16 @@ const agent: Holder = { type: "agent", id: "agent-1" };
 const other: Holder = { type: "agent", id: "agent-2" };
 
 function reset(): void {
+  try {
+    fs.chmodSync(userDataDir, 0o700);
+  } catch {
+    // Only needed after a test that made it read-only.
+  }
   resetUserData();
   resetGrantsForTest();
+  // Every test starts from a loaded policy, because saving before a load is
+  // refused — which is itself one of the cases below.
+  loadGrants();
   if (workRoot) fs.rmSync(workRoot, { recursive: true, force: true });
   workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mosaic-grants-test-"));
 }
@@ -68,9 +79,9 @@ function reset(): void {
 function folder(...segments: string[]): string {
   const dir = path.join(workRoot, ...segments);
   fs.mkdirSync(dir, { recursive: true });
-  // The temp root itself is reached through a symlink on macOS (/var ->
-  // /private/var), so resolve what we hand out: these helpers return real
-  // paths, and the one test that cares passes an unresolved path on purpose.
+  // The temp root is reached through a symlink on macOS (/var -> /private/var),
+  // so resolve what we hand out: these helpers return real paths, and the one
+  // test that cares passes an unresolved path on purpose.
   return fs.realpathSync.native(dir);
 }
 
@@ -85,8 +96,8 @@ function req(realPath: string) {
 }
 
 /** Write a grants.json by hand — for verbs and holders addGrant refuses. */
-function writeRaw(grants: unknown[], targets: unknown[] = []): void {
-  fs.writeFileSync(grantsPath, JSON.stringify({ schemaVersion: 1, grants, targets }));
+function writeRaw(grants: unknown[], targets: unknown[] = [], schemaVersion: unknown = 1): void {
+  fs.writeFileSync(grantsPath, JSON.stringify({ schemaVersion, grants, targets }));
 }
 
 function rawGrant(over: Record<string, unknown>): Record<string, unknown> {
@@ -109,6 +120,12 @@ function mustGrant(result: ReturnType<typeof addGrant>): Grant {
   assert.ok(result.success, `addGrant failed: ${result.success ? "" : result.error}`);
   return (result as { success: true; grant: Grant }).grant;
 }
+
+function targetPathOf(grant: Grant): string {
+  return (grant.target as PathTarget).path;
+}
+
+const asRoot = typeof process.getuid === "function" && process.getuid() === 0;
 
 // ── what a grant serves ─────────────────────────────────────────────────────
 
@@ -156,15 +173,34 @@ check("a file grant covers that file and not its directory or its siblings", () 
 });
 
 check("no verb implies another, except mutate satisfying append", () => {
-  writeRaw([
-    rawGrant({ id: "g_read", verb: "read" }),
-    rawGrant({ id: "g_mutate", verb: "mutate", holder: { type: "agent", id: "agent-2" } }),
-  ]);
+  assert.ok(verbSatisfies("read", "read"));
+  assert.ok(verbSatisfies("mutate", "append"));
+  assert.ok(verbSatisfies("mutate", "mutate"));
+  for (const [granted, requested] of [
+    ["read", "create"],
+    ["read", "delete"],
+    ["create", "append"],
+    ["append", "mutate"],
+    ["delete", "read"],
+  ] as const) {
+    assert.strictEqual(verbSatisfies(granted, requested), false, `${granted} satisfied ${requested}`);
+  }
+});
+
+check("a stored grant for a verb nobody can be granted is not served", () => {
+  // Gated at the check as well as at addGrant, so a hand-edited file cannot
+  // introduce a write grant ahead of the mediator that would honour it.
+  writeRaw([rawGrant({ id: "g_mutate", verb: "mutate" })]);
   loadGrants();
-  assert.strictEqual(allows([agent], "create", req(workRoot)), null);
-  assert.strictEqual(allows([agent], "delete", req(workRoot)), null);
-  assert.ok(allows([other], "append", req(workRoot)), "mutate satisfies append");
-  assert.strictEqual(allows([other], "create", req(workRoot)), null);
+  assert.strictEqual(listGrants().length, 1, "it loads as a record");
+  assert.strictEqual(allows([agent], "append", req(workRoot)), null, "and is served to nobody");
+  assert.strictEqual(allows([agent], "mutate", req(workRoot)), null);
+});
+
+check("a verb outside the vocabulary is not a record at all", () => {
+  writeRaw([rawGrant({ verb: "sudo" })]);
+  loadGrants();
+  assert.strictEqual(listGrants().length, 0);
 });
 
 check("a chain longer than one link is refused", () => {
@@ -178,10 +214,29 @@ check("a holder type with no code-bound identity is refused at both ends", () =>
   const dir = folder("docs");
   const result = addGrant({ holder: { type: "mcp-server", id: "weather" }, verb: "read", target: { type: "folder", path: dir } });
   assert.strictEqual(result.success, false);
-  // And refused again on the way out, in case one reached the file by hand.
   writeRaw([rawGrant({ holder: { type: "mcp-server", id: "weather" } })]);
   loadGrants();
   assert.strictEqual(allows([{ type: "mcp-server", id: "weather" }], "read", req(workRoot)), null);
+});
+
+check("a malformed request is null, not a thrown error", () => {
+  const dir = folder("docs");
+  mustGrant(addGrant({ holder: agent, verb: "read", target: { type: "folder", path: dir } }));
+  for (const request of [
+    undefined,
+    null,
+    {},
+    { kind: "path" },
+    { kind: "path", realPath: 42 },
+    { kind: "path", realPath: "relative/path" },
+    { kind: "box", realPath: dir },
+  ]) {
+    let result: unknown;
+    assert.doesNotThrow(() => {
+      result = allows([agent], "read", request as never);
+    }, `threw on ${JSON.stringify(request)}`);
+    assert.strictEqual(result, null);
+  }
 });
 
 // ── what cannot be granted ──────────────────────────────────────────────────
@@ -217,27 +272,83 @@ check("the same grant twice is refused, naming the one that exists", () => {
 });
 
 check("the stored path is the one the filesystem returned", () => {
-  // Handed a path through a symlink, the grant must name the real one —
-  // otherwise the mediator's boundary test compares against a string the
-  // kernel never agreed to.
   const real = folder("real");
   const link = path.join(workRoot, "link");
   fs.symlinkSync(real, link);
   const grant = mustGrant(addGrant({ holder: agent, verb: "read", target: { type: "folder", path: link } }));
-  assert.strictEqual(grant.target.path, real);
+  assert.strictEqual(targetPathOf(grant), real);
   assert.ok(allows([agent], "read", req(real)));
 });
 
 check("the witness is captured from disk and notices a replaced directory", () => {
   const dir = folder("docs");
   const grant = mustGrant(addGrant({ holder: agent, verb: "read", target: { type: "folder", path: dir } }));
-  const stored = (grant.target as { witness: { dev: number; ino: number } }).witness;
+  const stored = (grant.target as PathTarget).witness;
   const live = fs.statSync(dir);
   assert.ok(witnessMatches(stored, { dev: live.dev, ino: live.ino }));
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir);
   const replaced = fs.statSync(dir);
   assert.strictEqual(witnessMatches(stored, { dev: replaced.dev, ino: replaced.ino }), false);
+});
+
+// ── a narrowing that cannot be read is never dropped ────────────────────────
+
+check("a mistyped cap is refused at the point of granting", () => {
+  const dir = folder("docs");
+  const result = addGrant({
+    holder: agent,
+    verb: "read",
+    target: { type: "folder", path: dir },
+    scope: { maxFileBytes: "1048576" as never },
+  });
+  assert.strictEqual(result.success, false, "a string cap must not become no cap");
+  assert.ok(!result.success && result.error.includes("maxFileBytes"));
+  assert.strictEqual(listGrants().length, 0);
+});
+
+check("every unreadable scope field is refused, not ignored", () => {
+  const dir = folder("docs");
+  for (const scope of [
+    { maxFileBytes: Number.NaN },
+    { maxFileBytes: Infinity },
+    { maxFileBytes: -1 },
+    { maxBytes: 1.5 },
+    { extensions: "md" },
+    { extensions: ["md", 5] },
+    { extensions: [""] },
+    { includeHidden: "yes" },
+    { from: "tomorrow" },
+    { until: "end of the week" },
+    { until: "" },
+  ]) {
+    const result = addGrant({
+      holder: agent,
+      verb: "read",
+      target: { type: "folder", path: dir },
+      scope: scope as never,
+    });
+    assert.strictEqual(result.success, false, `${JSON.stringify(scope)} was accepted`);
+  }
+});
+
+check("a stored grant with an unreadable scope is dropped, not widened", () => {
+  writeRaw([
+    rawGrant({ id: "g_bad_cap", scope: { maxFileBytes: "1000" } }),
+    rawGrant({ id: "g_bad_window", scope: { until: "tomorrow" } }),
+    rawGrant({ id: "g_good", scope: { maxFileBytes: 1000 } }),
+  ]);
+  loadGrants();
+  assert.deepStrictEqual(listGrants().map((g) => g.id), ["g_good"]);
+  assert.strictEqual(allows([agent], "read", req(workRoot))!.scope.maxFileBytes, 1000);
+});
+
+check("an extension list is normalised, so forms intersect instead of clashing", () => {
+  writeRaw([rawGrant({ scope: { extensions: [".MD", "TXT"] } })], [
+    { type: "folder", path: workRoot, scope: { extensions: ["md"] } },
+  ]);
+  loadGrants();
+  assert.deepStrictEqual(allows([agent], "read", req(workRoot))!.scope.extensions, ["md"]);
 });
 
 // ── scope ───────────────────────────────────────────────────────────────────
@@ -257,7 +368,7 @@ check("a closed window refuses, and both ends are checked", () => {
   assert.strictEqual(allows([agent], "read", req(dir), Date.parse("2026-12-03T12:00:00.000Z")), null);
 });
 
-check("a target entry tightens the grant and never widens it", () => {
+check("a ceiling tightens the grant and never widens it", () => {
   writeRaw(
     [rawGrant({ scope: { maxFileBytes: 5_000_000, extensions: ["md", "txt"], includeHidden: true } })],
     [
@@ -272,8 +383,55 @@ check("a target entry tightens the grant and never widens it", () => {
   const decision = allows([agent], "read", req(workRoot));
   assert.ok(decision);
   assert.strictEqual(decision!.scope.maxFileBytes, 1_000_000, "the smaller cap wins");
-  assert.deepStrictEqual(decision!.scope.extensions, ["md"], "intersection, case-insensitively");
-  assert.strictEqual(decision!.scope.includeHidden, false, "the target is a ceiling");
+  assert.deepStrictEqual(decision!.scope.extensions, ["md"], "intersection, however written");
+  assert.strictEqual(decision!.scope.includeHidden, false, "the ceiling vetoes");
+});
+
+check("a window ceiling is compared as an instant, not as a string", () => {
+  // +09:00 puts this ceiling four hours EARLIER than the grant's, while being
+  // lexically larger. A string compare keeps the grant's and serves the call.
+  writeRaw(
+    [rawGrant({ scope: { until: "2026-12-02T00:00:00.000Z" } })],
+    [{ type: "folder", path: workRoot, scope: { until: "2026-12-02T05:00:00.000+09:00" } }],
+  );
+  loadGrants();
+  const at = Date.parse("2026-12-01T22:00:00.000Z");
+  assert.strictEqual(allows([agent], "read", req(workRoot), at), null);
+});
+
+check("every ceiling on a path applies, not just the first", () => {
+  writeRaw(
+    [rawGrant({ scope: { maxFileBytes: 9_000_000 } })],
+    [
+      { type: "folder", path: workRoot, scope: { maxFileBytes: 5_000_000 } },
+      { type: "folder", path: workRoot, scope: { maxFileBytes: 1_000 } },
+    ],
+  );
+  loadGrants();
+  assert.strictEqual(allows([agent], "read", req(workRoot))!.scope.maxFileBytes, 1_000);
+});
+
+check("a ceiling on a parent does not reach a grant on a folder inside it", () => {
+  const inner = folder("inner");
+  writeRaw(
+    [rawGrant({ target: { type: "folder", path: inner, witness: { dev: 1, ino: 2 } }, scope: { maxFileBytes: 9_000 } })],
+    [{ type: "folder", path: workRoot, scope: { maxFileBytes: 10 } }],
+  );
+  loadGrants();
+  assert.strictEqual(allows([agent], "read", req(inner))!.scope.maxFileBytes, 9_000);
+});
+
+check("allowed credential names are handed to the caller, from every ceiling", () => {
+  writeRaw(
+    [rawGrant({})],
+    [
+      { type: "folder", path: workRoot, allowNames: [".env"] },
+      { type: "folder", path: workRoot, allowNames: [".env.local", ".env"] },
+    ],
+  );
+  loadGrants();
+  const decision = allows([agent], "read", req(workRoot));
+  assert.deepStrictEqual([...decision!.allowNames!].sort(), [".env", ".env.local"]);
 });
 
 check("the most specific of two nested grants decides the scope", () => {
@@ -286,6 +444,26 @@ check("the most specific of two nested grants decides the scope", () => {
   loadGrants();
   assert.strictEqual(allows([agent], "read", req(inner))!.grant.id, "g_inner");
   assert.strictEqual(allows([agent], "read", req(outer))!.grant.id, "g_outer");
+});
+
+check("a decision cannot be edited into a wider one", () => {
+  const dir = folder("docs");
+  mustGrant(
+    addGrant({ holder: agent, verb: "read", target: { type: "folder", path: dir }, scope: { maxFileBytes: 10, extensions: ["md"] } }),
+  );
+  const decision = allows([agent], "read", req(dir))!;
+  assert.ok(Object.isFrozen(decision.grant), "the record is frozen");
+  try {
+    (decision.scope as { maxFileBytes?: number }).maxFileBytes = 9_000_000;
+    (decision.scope.extensions as string[]).push("key");
+    (decision.grant.target as { path: string }).path = "/";
+  } catch {
+    // Strict mode throws, sloppy mode ignores; either is fine.
+  }
+  const again = allows([agent], "read", req(dir))!;
+  assert.strictEqual(again.scope.maxFileBytes, 10);
+  assert.deepStrictEqual(again.scope.extensions, ["md"]);
+  assert.strictEqual(allows([agent], "read", req("/etc")), null);
 });
 
 // ── revocation ──────────────────────────────────────────────────────────────
@@ -332,31 +510,65 @@ check("a grant survives a reload with its target and scope intact", () => {
   loadGrants();
   const [reloaded] = listGrants();
   assert.strictEqual(reloaded.id, grant.id);
-  assert.strictEqual(reloaded.target.path, dir);
+  assert.strictEqual(targetPathOf(reloaded), dir);
   assert.strictEqual(reloaded.scope.maxFileBytes, 1024);
   assert.ok(allows([agent], "read", req(dir)));
+});
+
+check("granting before the policy is loaded does not overwrite it", () => {
+  // The damaging sequence: a forgotten load, then a save that replaces the
+  // user's whole policy with one grant.
+  const dir = folder("docs");
+  writeRaw([rawGrant({ id: "g_from_last_week" })]);
+  resetGrantsForTest();
+  const result = addGrant({ holder: agent, verb: "read", target: { type: "folder", path: dir } });
+  assert.strictEqual(result.success, false, "a grant made before the load must not save");
+  const onDisk = JSON.parse(fs.readFileSync(grantsPath, "utf8"));
+  assert.deepStrictEqual(onDisk.grants.map((g: Grant) => g.id), ["g_from_last_week"]);
+  assert.strictEqual(revokeGrant("g_from_last_week").revoked, false, "and nothing is in memory to revoke");
+});
+
+check("a file that cannot be read stops every save and is left alone", () => {
+  const dir = folder("docs");
+  // A directory where the file belongs: readFileSync throws EISDIR, which is
+  // not ENOENT and not a parse failure.
+  fs.mkdirSync(grantsPath, { recursive: true });
+  const result = loadGrants();
+  assert.strictEqual(result.discarded, true);
+  assert.strictEqual(listGrants().length, 0, "unreadable is no grants, never all grants");
+  assert.strictEqual(
+    addGrant({ holder: agent, verb: "read", target: { type: "folder", path: dir } }).success,
+    false,
+    "and nothing may be written over it",
+  );
+  assert.ok(fs.statSync(grantsPath).isDirectory(), "what was there is still there");
+  assert.strictEqual(asideFiles().length, 0, "nothing was moved: it may be fine and simply unreadable");
 });
 
 check("a file that does not parse loads as no grants and is set aside", () => {
   const dir = folder("docs");
   fs.writeFileSync(grantsPath, "{ not json");
   loadGrants();
-  assert.strictEqual(listGrants().length, 0, "unreadable is no grants, never all grants");
+  assert.strictEqual(listGrants().length, 0);
   assert.strictEqual(asideFiles().length, 1, "the original is kept");
-  // And the store is usable again: the bad file is out of the way, so the next
-  // grant saves rather than being refused forever.
+  // The bad file is out of the way, so the next grant saves rather than being
+  // refused forever.
   mustGrant(addGrant({ holder: agent, verb: "read", target: { type: "folder", path: dir } }));
   assert.strictEqual(JSON.parse(fs.readFileSync(grantsPath, "utf8")).grants.length, 1);
 });
 
-check("a file with no grants array is set aside too", () => {
+check("a file with no grants array, or another schema version, is set aside", () => {
   fs.writeFileSync(grantsPath, JSON.stringify({ schemaVersion: 1, permissions: [] }));
-  loadGrants();
-  assert.strictEqual(listGrants().length, 0);
+  assert.strictEqual(loadGrants().discarded, true);
   assert.strictEqual(asideFiles().length, 1);
+
+  writeRaw([rawGrant({})], [], 2);
+  assert.strictEqual(loadGrants().discarded, true);
+  assert.strictEqual(listGrants().length, 0, "a future format is not read as this one");
+  assert.strictEqual(asideFiles().length, 2);
 });
 
-check("unreadable entries are dropped, the readable ones kept, and a copy preserved", () => {
+check("unreadable grants are dropped, the readable ones kept, and a copy preserved", () => {
   writeRaw([
     rawGrant({ id: "g_good" }),
     rawGrant({ id: "g_no_witness", target: { type: "folder", path: workRoot } }),
@@ -370,12 +582,55 @@ check("unreadable entries are dropped, the readable ones kept, and a copy preser
   assert.strictEqual(aside.grants.length, 4, "nothing is lost from the set-aside copy");
 });
 
+check("an unreadable ceiling discards the whole file, because dropping one widens", () => {
+  // The inverse of a grant: a grant is permission, so dropping it is safe; a
+  // ceiling is a limit, so dropping it hands the holder more than it had.
+  writeRaw([rawGrant({ scope: { maxFileBytes: 9_000_000 } })], [
+    { type: "Folder", path: workRoot, scope: { maxFileBytes: 1_000 } },
+  ]);
+  assert.strictEqual(loadGrants().discarded, true);
+  assert.strictEqual(listGrants().length, 0);
+  assert.strictEqual(asideFiles().length, 1);
+
+  writeRaw([rawGrant({})], [{ type: "folder", path: workRoot, scope: { maxFileBytes: "1000" } }]);
+  assert.strictEqual(loadGrants().discarded, true, "a ceiling with an unreadable field counts too");
+
+  fs.writeFileSync(grantsPath, JSON.stringify({ schemaVersion: 1, grants: [rawGrant({})], targets: {} }));
+  assert.strictEqual(loadGrants().discarded, true, "and so does a targets field that is not a list");
+});
+
 check("a grant whose witness is missing does not become a grant with a default", () => {
-  // A default witness would be an authorisation nobody granted: it would match
-  // whatever happens to be at the path now.
   writeRaw([rawGrant({ target: { type: "folder", path: workRoot, witness: { dev: 1 } } })]);
   loadGrants();
   assert.strictEqual(allows([agent], "read", req(workRoot)), null);
+});
+
+check("a save that fails leaves nothing granted that was not written down", () => {
+  if (asRoot) {
+    console.log("      (skipped: running as root, where a read-only directory is still writable)");
+    return;
+  }
+  const dir = folder("docs");
+  const grant = mustGrant(addGrant({ holder: agent, verb: "read", target: { type: "folder", path: dir } }));
+  const second = folder("other");
+  fs.chmodSync(userDataDir, 0o500);
+  try {
+    const result = addGrant({ holder: other, verb: "read", target: { type: "folder", path: second } });
+    assert.strictEqual(result.success, false, "the add reports the failure");
+    assert.strictEqual(allows([other], "read", req(second)), null, "and is not served");
+
+    const revoke = revokeGrant(grant.id);
+    assert.strictEqual(revoke.revoked, true, "a revoke still takes effect in memory");
+    assert.strictEqual(revoke.persisted, false, "and says it did not reach the file");
+    assert.strictEqual(allows([agent], "read", req(dir)), null);
+  } finally {
+    fs.chmodSync(userDataDir, 0o700);
+  }
+  // The revoke did not reach the file, so a reload brings the grant back —
+  // which is what `persisted: false` was telling the caller.
+  resetGrantsForTest();
+  loadGrants();
+  assert.deepStrictEqual(listGrants().map((g) => g.id), [grant.id]);
 });
 
 console.log(`\n${passed} checks passed`);

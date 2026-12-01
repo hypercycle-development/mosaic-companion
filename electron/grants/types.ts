@@ -58,7 +58,12 @@ export type Target = PathTarget | HolderTarget;
 export interface Scope {
   maxFileBytes?: number;
   maxBytes?: number;
-  /** Allow-list, matched case-insensitively against the real file name. */
+  /**
+   * Allow-list, stored lowercase and without a leading dot, and compared
+   * against the real file name the same way. **An empty list admits nothing**,
+   * which is what the intersection of two disjoint lists produces — do not
+   * read an empty list as "unrestricted".
+   */
   extensions?: string[];
   /** Dot entries are out of every listing and read unless this is true. */
   includeHidden?: boolean;
@@ -77,10 +82,18 @@ export interface Grant {
 }
 
 /**
- * Per-target policy, independent of who holds a grant on it. `scope` is the
- * ceiling for every grant naming this target; `allowNames` is a per-path
+ * Per-target policy, independent of who holds a grant on it. `scope` is a
+ * ceiling on every grant naming this target; `allowNames` is a per-path
  * override for credential-named files, and unlocks nothing in the fixed deny
  * set.
+ *
+ * Matched by **exact path**, not by subtree: an entry on a folder does not
+ * constrain a grant on a folder inside it. Where several entries name one
+ * path, all of them apply and the tightest value of each field wins.
+ *
+ * Nothing writes these yet. The file is their only source, so a file whose
+ * entries cannot be read is not used at all — dropping a ceiling widens a
+ * grant, which is the opposite of what dropping a grant does.
  */
 export interface TargetEntry {
   type: "folder" | "file";
@@ -108,8 +121,17 @@ export interface AccessRequest {
  * The grant that allowed the operation, and the scope the caller must then
  * enforce. `allows` answers whether a grant is in force; the boundary, the deny
  * set, the witness and the per-file parts of `scope` are the mediator's.
+ *
+ * Frozen, like the record inside it: a decision is an answer about one
+ * operation, not a handle to edit the policy with.
  */
 export interface GrantDecision {
   grant: Grant;
   scope: Scope;
+  /**
+   * Credential-named files the caller may read inside this target, collected
+   * from every ceiling naming it. Absent when there are none, so the caller
+   * does not have to look the target up again.
+   */
+  allowNames?: string[];
 }
