@@ -21,6 +21,7 @@ import { hasTodaConfig } from "./integrations/web3/toda";
 import { mergeBuiltinAgents } from "./defaultAiAgents";
 import { getErrorMessage } from "./utils";
 import { canEncrypt, decryptKey, encryptKey, isEncryptedKey } from "./agentKeyCrypto";
+import { isStoreReference, resolveReference } from "./keystore/reference";
 
 export interface AIAgent {
   id: string | number;
@@ -68,10 +69,17 @@ export function readAgentsStored(): AIAgent[] {
     console.error("Failed to read AI agents:", getErrorMessage(error));
   }
   const { agents, changed } = mergeBuiltinAgents(raw);
+  // A key-store reference is neither plaintext nor an encrypted key. Counting
+  // it as plaintext here would rewrite the file and encrypt the reference,
+  // after which it names nothing.
   const needsMigration =
     canEncrypt() &&
     agents.some(
-      (a) => typeof a.apiKey === "string" && a.apiKey !== "" && !isEncryptedKey(a.apiKey),
+      (a) =>
+        typeof a.apiKey === "string" &&
+        a.apiKey !== "" &&
+        !isEncryptedKey(a.apiKey) &&
+        !isStoreReference(a.apiKey),
     );
   if (changed || needsMigration) {
     writeAgents(agents);
@@ -87,6 +95,17 @@ export function readAgentsStored(): AIAgent[] {
 export function readAgents(): AIAgent[] {
   return readAgentsStored().map((agent) => {
     if (typeof agent.apiKey !== "string") return agent;
+    if (isStoreReference(agent.apiKey)) {
+      const resolved = resolveReference(agent.apiKey);
+      // `=== true`: this project typechecks without strictNullChecks, so a
+      // truthy test does not narrow the union.
+      if (resolved.ok === true) return { ...agent, apiKey: resolved.value };
+      // Locked is a different thing to tell the user than lost: one is
+      // "unlock to use this agent", the other is "enter the key again".
+      return resolved.reason === "locked"
+        ? { ...agent, apiKey: "", apiKeyLocked: true }
+        : { ...agent, apiKey: "", apiKeyUnavailable: true };
+    }
     const { value, failed } = decryptKey(agent.apiKey);
     if (failed) return { ...agent, apiKey: "", apiKeyUnavailable: true };
     return { ...agent, apiKey: value };
@@ -99,8 +118,12 @@ export function readAgents(): AIAgent[] {
  */
 export function writeAgents(agents: AIAgent[]): boolean {
   const stored = agents.map((agent) => {
-    const { apiKeyUnavailable: _apiKeyUnavailable, ...rest } = agent;
+    const { apiKeyUnavailable: _apiKeyUnavailable, apiKeyLocked: _apiKeyLocked, ...rest } = agent;
     if (typeof rest.apiKey !== "string") return rest;
+    // A reference is written back as it stands. Encrypting it would turn a
+    // name for a secret into a blob that names nothing, and the key it points
+    // at would still be in the store with no way left to reach it.
+    if (isStoreReference(rest.apiKey)) return rest;
     return { ...rest, apiKey: encryptKey(rest.apiKey) };
   });
   try {

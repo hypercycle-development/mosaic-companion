@@ -22,6 +22,8 @@ export interface AIAgentConfig {
    * can't be decrypted on this machine. Never persisted.
    */
   apiKeyUnavailable?: boolean;
+  /** Transient: the key is in the key store and the store is locked. */
+  apiKeyLocked?: boolean;
   baseUrl?: string; // Custom/Ollama endpoint, or Hypercycle node base (see hypercycleBackend)
   model: string;
   maxTokens?: number;
