@@ -113,6 +113,15 @@ function boundaries(): Boundaries {
   return boundariesCache;
 }
 
+/**
+ * The home directory the boundary is drawn against. Anything in this feature
+ * that needs to know where home is reads it from here, so there is one notion
+ * of it rather than one per caller.
+ */
+export function homeRoot(): string {
+  return boundaries().home;
+}
+
 function isWithin(root: string, candidate: string): boolean {
   if (candidate === root) return true;
   return candidate.startsWith(root.endsWith(path.sep) ? root : root + path.sep);

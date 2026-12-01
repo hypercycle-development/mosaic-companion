@@ -174,6 +174,67 @@ export function invokeIpc(channel: string, senderId: number, ...args: unknown[])
   return handler({ sender: { id: senderId } }, ...(args as never[]));
 }
 
+/**
+ * As `invokeIpc`, but the caller supplies the whole event. Needed by handlers
+ * that compare `event.sender` against a window's `webContents` by identity, or
+ * check `event.senderFrame` — neither of which a sender id can express.
+ */
+export function invokeIpcWithEvent(channel: string, event: unknown, ...args: unknown[]): unknown {
+  const handler = ipcHandlers.get(channel);
+  if (!handler) {
+    throw new Error(`ipcMain stub: no handler registered for "${channel}"`);
+  }
+  return handler(event as IpcInvokeEventStub, ...(args as never[]));
+}
+
 export function resetIpcMain(): void {
   ipcHandlers.clear();
+}
+
+// =============================================================================
+// BrowserWindow and dialog
+// =============================================================================
+
+/**
+ * Enough of a window for a handler that checks whether a message came from the
+ * main window's main frame. A test builds one, then invokes with an event that
+ * either carries that `webContents` or does not.
+ */
+export interface BrowserWindowStub {
+  webContents: { id: number; mainFrame: unknown };
+  isDestroyed(): boolean;
+}
+
+export function makeWindowStub(id: number): BrowserWindowStub {
+  return {
+    webContents: { id, mainFrame: { name: "main" } },
+    isDestroyed: () => false,
+  };
+}
+
+/** Present so a named import resolves; nothing here constructs one. */
+export const BrowserWindow = {
+  getAllWindows: (): BrowserWindowStub[] => [],
+};
+
+export interface OpenDialogResultStub {
+  canceled: boolean;
+  filePaths: string[];
+}
+
+/**
+ * Mutable on purpose, like `safeStorage`. The default is a cancelled picker, so
+ * a test that means "the user chose a folder" has to say so rather than passing
+ * by accident.
+ */
+export const dialog = {
+  showOpenDialog: async (): Promise<OpenDialogResultStub> => ({ canceled: true, filePaths: [] }),
+};
+
+export function setOpenDialogResult(result: OpenDialogResultStub): void {
+  dialog.showOpenDialog = async () => result;
+}
+
+export function resetDialog(): void {
+  dialog.showOpenDialog = async () => ({ canceled: true, filePaths: [] });
 }
