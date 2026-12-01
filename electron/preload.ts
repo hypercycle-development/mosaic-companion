@@ -102,11 +102,18 @@ contextBridge.exposeInMainWorld("electronAPI", {
     execute: (
       fullName: string,
       args: Record<string, unknown>,
-      context?: { agentId?: string },
+      context?: { agentId?: string; turnHandle?: string },
     ) => ipcRenderer.invoke("tools:execute", fullName, args, context),
     listModules: () => ipcRenderer.invoke("tools:list-modules"),
     getSystemPrompt: () => ipcRenderer.invoke("tools:get-system-prompt"),
     getActionPatterns: () => ipcRenderer.invoke("tools:get-action-patterns"),
+  },
+  // Agent turns. `open` returns an opaque handle to pass as
+  // `context.turnHandle` on `tools:execute`; the main process resolves it to
+  // the agent. A handle only works from the window that opened it.
+  turns: {
+    open: (agentId: string) => ipcRenderer.invoke("turns:open", agentId),
+    close: (handle: string) => ipcRenderer.invoke("turns:close", handle),
   },
   // Linux AppImage sandbox state (read-only)
   sandbox: {

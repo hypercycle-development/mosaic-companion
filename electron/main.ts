@@ -68,7 +68,8 @@ import {
   setBucketEventSink,
 } from "./addons/buckets";
 import { grantBucket, declineBucket, revokeBucket, findBucketGrant } from "./addons/state";
-import { installWebviewAttachGuards, ADDON_PRELOAD_PATH, broadcastAddonEvent } from "./addons/webviews";
+import { installWebviewAttachGuards, ADDON_PRELOAD_PATH, broadcastAddonEvent, getAddonIdForSender } from "./addons/webviews";
+import { closeTurn, closeTurnsForSender, openTurn } from "./turns";
 import { ADDON_SCHEME_PRIVILEGE, registerAddonProtocolHandler } from "./addons/protocol";
 import { registerAddonApi } from "./addons/api/index";
 import { broadcastThemeToAddons } from "./addons/theme";
@@ -291,6 +292,17 @@ function createWindow(urlToLoad: string | null = null): BrowserWindow {
   // contextIsolation/sandbox/nodeIntegration/preload for every
   // mosaic-addon:// webview, and preload-stripping for every other one.
   installWebviewAttachGuards(win);
+
+  // Turn handles die with the renderer that opened them. The id is captured
+  // here rather than read in the listener: a destroyed webContents is not a
+  // safe thing to read properties off.
+  //
+  // `did-navigate` covers reload (including the powerMonitor resume reload
+  // below) — the webContents id survives a reload, so without this the new
+  // JS context's turns pile up behind handles nothing holds any more.
+  const rendererId = win.webContents.id;
+  win.webContents.on("destroyed", () => closeTurnsForSender(rendererId));
+  win.webContents.on("did-navigate", () => closeTurnsForSender(rendererId));
 
   // Pushed to addon webviews subscribed to "window:focus-changed".
   win.on('focus', () => broadcastAddonEvent('window:focus-changed', { focused: true }));
@@ -687,6 +699,38 @@ ipcMain.handle("window:close", () => {
 
 ipcMain.handle("window:is-maximized", () => {
   return mainWindow ? mainWindow.isMaximized() : false;
+});
+
+// Agent turns — the handle a `tools:execute` call cites so the main process
+// reads the calling agent out of its own table instead of out of the call.
+// Both handlers take identity from `event.sender.id` and nothing else.
+//
+// Addon webviews are refused: addons do not run agent turns, and a handle
+// opened by one would attribute an addon's tool calls to an agent.
+// `getAddonIdForSender` returning undefined is the only "not an addon" test
+// there is — the sender cannot be asked.
+ipcMain.handle("turns:open", async (event: IpcMainInvokeEvent, agentId: string) => {
+  const addonId = getAddonIdForSender(event.sender.id);
+  if (addonId) {
+    console.warn(`[turns] turns:open refused for addon "${addonId}"`);
+    return { success: false, error: "Addons cannot open agent turns" };
+  }
+  try {
+    return { success: true, handle: openTurn(agentId, event.sender.id) };
+  } catch (error) {
+    return { success: false, error: getErrorMessage(error) };
+  }
+});
+
+ipcMain.handle("turns:close", async (event: IpcMainInvokeEvent, handle: string) => {
+  const addonId = getAddonIdForSender(event.sender.id);
+  if (addonId) {
+    console.warn(`[turns] turns:close refused for addon "${addonId}"`);
+    return { success: false, error: "Addons cannot close agent turns" };
+  }
+  // `false` for a handle this sender never had open — not an error worth
+  // raising, since closing twice is the normal shape of a finally block.
+  return { success: true, closed: closeTurn(handle, event.sender.id) };
 });
 
 // File dialog for sandbox tool installation

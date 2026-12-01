@@ -71,14 +71,23 @@ function extractMosaicMediaUrls(text: string): string[] {
  *
  * Routes to the built-in ToolRegistry first (Gmail, Web3, Vault, WASM tools).
  * Falls back to MCP servers if the module isn't found in the registry.
+ *
+ * `turnHandle` comes from `electronAPI.turns.open` and is what the main
+ * process resolves the calling agent from — `agentId` is only a claim. Calling
+ * without a handle still works and is attributed by `agentId` alone. Passing a
+ * closed or expired handle does not: the call is refused.
  */
-export async function executeToolCall(action: ParsedAction, agentId?: string): Promise<ToolCallOutput> {
+export async function executeToolCall(
+  action: ParsedAction,
+  agentId?: string,
+  turnHandle?: string,
+): Promise<ToolCallOutput> {
   if (action.type !== "TOOL_CALL" || !action.params) {
     return { text: "Invalid tool action" };
   }
 
   const { server, tool, args } = action.params;
-  const context = agentId ? { agentId } : undefined;
+  const context = agentId || turnHandle ? { agentId, turnHandle } : undefined;
 
   // 1. Try built-in ToolRegistry first
   try {

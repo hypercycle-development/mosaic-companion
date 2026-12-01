@@ -34,6 +34,7 @@ import {
   getMCPSystemPrompt,
   parseMosaicUI,
   getRichUISystemPrompt,
+  type ToolCallOutput,
 } from "../services/ActionParser";
 import ReactMarkdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
@@ -270,6 +271,38 @@ const RenderMessageContent: React.FC<{ content: string; role: "assistant" | "use
 /** Filter out ephemeral [System Context] messages — they should never be persisted */
 const stripSystemContext = (msgs: ChatMessage[]): ChatMessage[] =>
   msgs.filter(m => !m.content.startsWith("[System Context]"));
+
+// =============================================================================
+// Agent Turns
+// =============================================================================
+
+/**
+ * Open the turn a tool call will cite, or `undefined` if one cannot be had.
+ *
+ * `undefined` is a working state, not a failure: the call then carries only
+ * `agentId`, which is what every call carried before turns existed. A refusal
+ * here must never cost the user their chat turn.
+ */
+const openAgentTurn = async (agentId: string): Promise<string | undefined> => {
+  try {
+    const result = await window.electronAPI?.turns?.open?.(agentId);
+    if (result?.success && result.handle) return result.handle;
+    console.warn("[Chatview] No turn handle for this tool call:", result?.error ?? "turns channel unavailable");
+  } catch (e) {
+    console.warn("[Chatview] turns.open failed:", e);
+  }
+  return undefined;
+};
+
+/** Close a turn. Takes `undefined` so it can sit in a finally block unguarded. */
+const closeAgentTurn = async (handle: string | undefined): Promise<void> => {
+  if (!handle) return;
+  try {
+    await window.electronAPI?.turns?.close?.(handle);
+  } catch (e) {
+    console.warn("[Chatview] turns.close failed; the handle will expire on its own:", e);
+  }
+};
 
 export const ChatView: React.FC<ChatViewProps> = ({
   onNavigate,
@@ -683,7 +716,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
              // Keep streaming indicator while tool executes
              setStreamingContent(`🛠️ Executing ${toolLabel}...`);
 
-             const result = await executeToolCall(action, selectedAgent!.id);
+             // One turn per tool call, closed before anything else can throw.
+             // The handle is what the main process resolves the agent from;
+             // `selectedAgent!.id` still goes along, unchanged, as before.
+             const turnHandle = await openAgentTurn(selectedAgent!.id);
+             let result: ToolCallOutput;
+             try {
+               result = await executeToolCall(action, selectedAgent!.id, turnHandle);
+             } finally {
+               await closeAgentTurn(turnHandle);
+             }
 
              // Fire any toast blocks from the tool response
              const blocksAfterToast = result.uiBlocks

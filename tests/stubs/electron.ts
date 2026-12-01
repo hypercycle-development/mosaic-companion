@@ -129,3 +129,51 @@ export function resetSafeStorage(): void {
 export function enableStubRoundTrip(): void {
   safeStorage.decryptString = decryptStub;
 }
+
+// =============================================================================
+// ipcMain
+// =============================================================================
+
+/**
+ * Enough of `ipcMain` to capture a module's handlers and call them with a
+ * chosen sender, which is the only way to test a handler that decides anything
+ * from `event.sender.id`.
+ *
+ * The event this stub passes carries `sender.id` and nothing else — a handler
+ * that reaches for more of `IpcMainInvokeEvent` will fail here, which is the
+ * intended signal rather than a gap in the stub.
+ */
+export interface IpcInvokeEventStub {
+  sender: { id: number };
+}
+
+type IpcInvokeHandler = (event: IpcInvokeEventStub, ...args: never[]) => unknown;
+
+const ipcHandlers = new Map<string, IpcInvokeHandler>();
+
+export const ipcMain = {
+  handle(channel: string, handler: IpcInvokeHandler): void {
+    ipcHandlers.set(channel, handler);
+  },
+  handleOnce(channel: string, handler: IpcInvokeHandler): void {
+    ipcHandlers.set(channel, handler);
+  },
+  removeHandler(channel: string): void {
+    ipcHandlers.delete(channel);
+  },
+  on(): void {},
+  removeAllListeners(): void {},
+};
+
+/** Call a captured handler as `senderId` would have. Throws if nothing registered it. */
+export function invokeIpc(channel: string, senderId: number, ...args: unknown[]): unknown {
+  const handler = ipcHandlers.get(channel);
+  if (!handler) {
+    throw new Error(`ipcMain stub: no handler registered for "${channel}"`);
+  }
+  return handler({ sender: { id: senderId } }, ...(args as never[]));
+}
+
+export function resetIpcMain(): void {
+  ipcHandlers.clear();
+}
