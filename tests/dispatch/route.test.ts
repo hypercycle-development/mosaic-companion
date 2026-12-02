@@ -44,18 +44,16 @@ check("a connected server name routes to MCP", () => {
   assert.strictEqual(route.to, "mcp");
 });
 
-check("a name nobody owns is refused, and the refusal names what there is", () => {
+check("a name nobody owns is refused, and the refusal enumerates nothing", () => {
   const route = routeToolCall("ghost", { builtinModules: BUILTINS, mcpServers: SERVERS });
   assert.strictEqual(route.to, "none");
   const error = (route as { error: string }).error;
   assert.ok(error.includes("ghost"), "says which name failed");
-  assert.ok(error.includes("notion") && error.includes("gmail"), "lists both kinds");
-});
-
-check("with nothing connected at all, the refusal says so rather than listing nothing", () => {
-  const route = routeToolCall("web3", { builtinModules: [], mcpServers: [] });
-  assert.strictEqual(route.to, "none");
-  assert.ok((route as { error: string }).error.includes("no others"));
+  // listModules() includes modules the prompt leaves out when they are not
+  // available, so naming what is here would tell the model they exist.
+  for (const name of [...BUILTINS, ...SERVERS]) {
+    assert.ok(!error.includes(name), `the refusal must not name ${name}`);
+  }
 });
 
 check("a collision routes to the built-in, which is the precedence that held", () => {
@@ -67,7 +65,21 @@ check("a collision routes to the built-in, which is the precedence that held", (
 check("an unknown built-in list does not let absence prove anything", () => {
   const route = routeToolCall("web3", { builtinModules: null, mcpServers: SERVERS });
   assert.strictEqual(route.to, "builtin", "the side that could not be asked is the one to try");
-  assert.strictEqual((route as { fallBackToMcp: boolean }).fallBackToMcp, false);
+  assert.strictEqual((route as { fallBackToMcp: boolean }).fallBackToMcp, true);
+});
+
+check("a server named like a built-in is not reached while the registry is unasked", () => {
+  // The startup case: mcp:list-servers is registered at module load and
+  // tools:list-modules only after every module has initialised. Routing
+  // straight to MCP here would redeliver a call the registry was never asked
+  // about — the exact thing this change closes.
+  const route = routeToolCall("web3", { builtinModules: null, mcpServers: ["web3", "notion"] });
+  assert.strictEqual(route.to, "builtin");
+  assert.strictEqual(
+    (route as { fallBackToMcp: boolean }).fallBackToMcp,
+    true,
+    "and only the registry's own `reason` may move it on",
+  );
 });
 
 check("an unknown server list sends an unrecognised name to MCP", () => {

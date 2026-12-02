@@ -114,30 +114,34 @@ export function routeToolCall(server: string, targets: DispatchTargets): ToolRou
   }
 
   if (isBuiltin) return { to: "builtin", fallBackToMcp: false };
+
+  // THE BUILT-IN LIST BEING UNREADABLE IS TESTED BEFORE THE MCP LIST, and that
+  // order is the whole point. The other way round, a name present in the MCP
+  // list went straight to MCP while nobody had asked the registry whether it
+  // owned that name — which is the redelivery this change exists to close,
+  // reachable during startup, because `mcp:list-servers` is registered at
+  // module load and `tools:list-modules` only after every module has
+  // initialised. Try the registry, and let only `reason` move the call on.
+  if (builtinModules === null) return { to: "builtin", fallBackToMcp: true };
+
   if (isMcp) return { to: "mcp" };
 
-  // Known not to be here. Say so once, to the caller that can act on it.
-  if (builtinModules !== null && mcpServers !== null) {
-    const known = [...builtinModules, ...mcpServers];
-    return {
-      to: "none",
-      error:
-        known.length > 0
-          ? `No tool provider called "${server}" is available. These are: ${known.join(", ")}. ` +
-            `Use one of those, or tell the user that "${server}" is not connected.`
-          : `No tool provider called "${server}" is available, and no others are either. ` +
-            `Tell the user no tools are connected.`,
-    };
-  }
+  // The built-in list is known and does not have it; if the MCP list could not
+  // be read, absence there proves nothing, so try it.
+  if (mcpServers === null) return { to: "mcp" };
 
-  // One list is unknown, so absence from the other proves nothing: try the
-  // side that could not be asked rather than refusing on half the picture.
-  if (builtinModules === null && mcpServers !== null) return { to: "builtin", fallBackToMcp: false };
-  if (mcpServers === null && builtinModules !== null) return { to: "mcp" };
-
-  // Neither list could be read. Keep the old order, but let only the
-  // registry's `reason` field — never its wording — move the call on.
-  return { to: "builtin", fallBackToMcp: true };
+  // Both lists are known and neither owns the name. Say so once, in terms the
+  // caller can act on — WITHOUT naming what is here. `listModules()` includes
+  // modules the prompt deliberately left out: `getSystemPrompt` skips a module
+  // whose `isAvailable()` is false, so Gmail unauthenticated and Folders with
+  // nothing granted are absent from what the model was told, and listing them
+  // in a refusal would tell it they exist. Installed tool ids likewise.
+  return {
+    to: "none",
+    error:
+      `No tool provider called "${server}" is available. Use one of the tools listed in your ` +
+      `instructions, or tell the user that "${server}" is not connected.`,
+  };
 }
 
 /** Ask both sides what they own. Either may fail; a failure is null, not empty. */

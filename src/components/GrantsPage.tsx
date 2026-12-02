@@ -97,9 +97,20 @@ function formatBytes(count: number): string {
   return `${(count / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/**
+ * A named month, not a numeric one. `toLocaleDateString()` rendered the grant
+ * made on 2 December as "12/2/2026", which reads as 12 February to most of the
+ * world and as 2 December to some of it — on a record whose whole job is to
+ * tell the user what they agreed to and when.
+ */
 function formatDate(iso: string): string {
   const at = Date.parse(iso);
-  return Number.isNaN(at) ? iso : new Date(at).toLocaleDateString();
+  if (Number.isNaN(at)) return iso;
+  return new Date(at).toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
 }
 
 // =============================================================================
@@ -216,7 +227,7 @@ const HolderPicker: React.FC<{
 
       {candidates.length === 0 ? (
         <p className="text-sm text-gray-500 italic">
-          No agents or addons to grant this to yet. Add an agent in AI Chat first.
+          No agents to grant this to yet. Add an agent in AI Chat first.
         </p>
       ) : (
         <div className="space-y-1 max-h-64 overflow-y-auto">
@@ -337,26 +348,53 @@ export const GrantsPage: React.FC = () => {
   }, []);
 
   const loadCandidates = useCallback(async (): Promise<void> => {
-    try {
-      const [agents, addons] = await Promise.all([
-        window.electronAPI?.aiAgents?.get() ?? [],
-        window.electronAPI?.addons?.list() ?? [],
-      ]);
-      setCandidates([
-        ...agents.map((agent) => ({
-          holder: { type: "agent" as const, id: String(agent.id) },
-          name: agent.name,
-        })),
-        ...addons.map((addon) => ({
-          holder: { type: "addon" as const, id: addon.id },
-          name: addon.name,
-        })),
-      ]);
-    } catch {
-      // Names only. Without them the rows show holder ids, which is worse to
-      // read but not wrong, so this is not worth a banner.
-      setCandidates([]);
-    }
+    // One side at a time, not Promise.all: all-or-nothing meant that if the
+    // add-on list rejected, a profile with three agents was told "no agents or
+    // addons to grant this to yet. Add an agent in AI Chat first" and could not
+    // grant at all. Either list failing should cost only its own names.
+    const settle = async <T,>(call: () => Promise<T[]> | undefined): Promise<T[]> => {
+      try {
+        return (await call()) ?? [];
+      } catch {
+        return [];
+      }
+    };
+
+    const [agents, addons] = await Promise.all([
+      settle(() => window.electronAPI?.aiAgents?.get()),
+      settle(() => window.electronAPI?.addons?.list()),
+    ]);
+
+    setCandidates([
+      ...agents.map((agent: { id: unknown; name: string }) => ({
+        holder: { type: "agent" as const, id: String(agent.id) },
+        name: agent.name,
+      })),
+      ...addons.map((addon: { id: string; name: string }) => ({
+        holder: { type: "addon" as const, id: addon.id },
+        name: addon.name,
+      })),
+    ]);
+  }, []);
+
+  /**
+   * Who a folder may be granted to today, as opposed to whose name a row can
+   * show. Add-ons are in `candidates` so an existing add-on grant reads as a
+   * name rather than an id, and out of this list because NOTHING SERVES ONE:
+   * no add-on path consults the folder mediator, so granting to one would
+   * record a promise the app does not keep. Put them back the moment an add-on
+   * can actually read a granted folder.
+   */
+  const grantable = useMemo(
+    () => candidates.filter((candidate) => candidate.holder.type === "agent"),
+    [candidates],
+  );
+
+  /** The user backed out of naming holders: main forgets the pick. */
+  const abandonPick = useCallback(async (): Promise<void> => {
+    setPicked(null);
+    setRefusal(null);
+    await callMain(window.electronAPI?.grants?.forgetPick?.());
   }, []);
 
   useEffect(() => {
@@ -517,9 +555,9 @@ export const GrantsPage: React.FC = () => {
       {picked && (
         <HolderPicker
           folder={picked}
-          candidates={candidates}
+          candidates={grantable}
           busy={granting}
-          onCancel={() => setPicked(null)}
+          onCancel={() => void abandonPick()}
           onGrant={(holders) => void grant(holders)}
         />
       )}

@@ -148,11 +148,18 @@ export function grantRows(home: string = homeRoot()): GrantRow[] {
 // =============================================================================
 
 /**
- * Paths the picker returned, per sender. `grants:create` accepts nothing else,
- * so a renderer cannot name a folder the user did not choose in this window.
- * Cleared when the sender goes away.
+ * The path the picker last returned, per sender. `grants:create` accepts
+ * nothing else, so a renderer cannot name a folder the user did not choose in
+ * this window. Cleared when the sender goes away.
+ *
+ * ONE PATH, NOT A SET, and dropped when the user backs out — both from a review
+ * on 2026-12-02. A set outlived the grant it was made for: picking a folder and
+ * then cancelling at the "who may read it" step left that path grantable for
+ * the life of the window, with no picker on screen, which is the standing
+ * permission the spend-on-use rule exists to prevent. The window is now the
+ * interval between the pick and the user's next action on it.
  */
-const pickedBySender = new Map<number, Set<string>>();
+const pickedBySender = new Map<number, string>();
 
 function isMainFrameOfMainWindow(event: IpcMainInvokeEvent, mainWindow: BrowserWindow | null): boolean {
   if (!mainWindow || mainWindow.isDestroyed()) return false;
@@ -203,12 +210,22 @@ export function registerGrantsIpc(getMainWindow: () => BrowserWindow | null): vo
     const refused = folderGrantRefusal(requested);
     if (refused) return { refused };
 
-    // The resolved path is what is remembered and what a grant will name.
+    // The resolved path is what is remembered and what a grant will name. It
+    // replaces any earlier pick rather than joining it: only the folder the
+    // user is looking at now is grantable.
     const real = fs.realpathSync.native(requested);
-    const picked = pickedBySender.get(event.sender.id) ?? new Set<string>();
-    picked.add(real);
-    pickedBySender.set(event.sender.id, picked);
+    pickedBySender.set(event.sender.id, real);
     return { path: real, shortPath: shortenPath(real) };
+  });
+
+  /**
+   * The user backed out of the holder step. Forget the pick: it was permission
+   * for the grant they were making, and they stopped making it.
+   */
+  ipcMain.handle("grants:forget-pick", (event) => {
+    if (!guard(event)) return { success: false, error: "Not available here" };
+    pickedBySender.delete(event.sender.id);
+    return { success: true };
   });
 
   /**
@@ -218,16 +235,23 @@ export function registerGrantsIpc(getMainWindow: () => BrowserWindow | null): vo
   ipcMain.handle("grants:create", (event, folder: unknown, holders: unknown) => {
     if (!guard(event)) return { success: false, error: "Not available here" };
     if (typeof folder !== "string") return { success: false, error: "A folder is required" };
-    const picked = pickedBySender.get(event.sender.id);
-    if (!picked?.has(folder)) {
+    if (pickedBySender.get(event.sender.id) !== folder) {
       // Not an error the user caused: it is the rule that main grants only what
       // main's own picker returned.
       return { success: false, error: "That folder was not chosen in this window" };
     }
+    // Holders are checked BEFORE the pick is spent: a call with none is not an
+    // attempt to grant, and burning the pick on it would make the user open the
+    // picker again to fix a mistake they could not see.
+    if (!Array.isArray(holders) || holders.length === 0) {
+      return { success: false, error: "At least one holder is required" };
+    }
     // Spent on use. A pick is permission for the grant the user was making,
     // not standing permission for the life of the window — otherwise a folder
-    // chosen once could be granted to anyone, later, with no picker shown.
-    picked.delete(folder);
+    // chosen once could be granted to anyone, later, with no picker shown. It
+    // is spent even if what follows refuses: the picker reopens on a refusal,
+    // and the path must not stay grantable in the meantime.
+    pickedBySender.delete(event.sender.id);
 
     // Checked again here rather than trusted from pick time. What is at that
     // path can have changed since, and `addGrant` resolves the path afresh, so
@@ -240,9 +264,6 @@ export function registerGrantsIpc(getMainWindow: () => BrowserWindow | null): vo
       }
     } catch {
       return { success: false, error: "That folder is no longer there" };
-    }
-    if (!Array.isArray(holders) || holders.length === 0) {
-      return { success: false, error: "At least one holder is required" };
     }
 
     const results = holders.map((holder) => {

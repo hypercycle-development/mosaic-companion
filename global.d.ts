@@ -367,6 +367,12 @@ declare global {
         revoke: (id: string) => Promise<{ success: boolean; persisted?: boolean; error?: string }>;
         /** Opens the picker. Nothing else makes a path grantable. */
         pickFolder: () => Promise<PickResult>;
+        /**
+         * Drops the pick without granting. Call it when the user backs out of
+         * naming holders: otherwise the path stays grantable with no picker on
+         * screen, which is the standing permission the two steps exist to stop.
+         */
+        forgetPick: () => Promise<{ success: boolean; error?: string }>;
         create: (
           folder: string,
           holders: Holder[],

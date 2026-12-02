@@ -204,6 +204,7 @@ check("every channel refuses a sender that is not the main window's main frame",
     ["grants:list", []],
     ["grants:revoke", ["g_whatever"]],
     ["grants:pick-folder", []],
+    ["grants:forget-pick", []],
     ["grants:create", [docs, [{ type: "agent", id: "agent-2" }]]],
   ] as [string, unknown[]][]) {
     const result = (await invokeIpcWithEvent(channel, fromElsewhere(), ...args)) as Record<string, unknown>;
@@ -257,6 +258,67 @@ check("the picker's folder can be granted, and to several holders at once", asyn
   assert.strictEqual(created.success, true);
   assert.strictEqual(created.results.filter((r) => r.success).length, 3, "one picker trip, three grants");
   assert.strictEqual(listGrants().length, 3);
+});
+
+check("backing out of the holder step forgets the pick", async () => {
+  // The case a review found: the pick outlived the grant it was made for, so a
+  // folder chosen and then abandoned stayed grantable with no picker on screen.
+  const docs = dirIn(home, "docs");
+  setOpenDialogResult({ canceled: false, filePaths: [docs] });
+  await invokeIpcWithEvent("grants:pick-folder", fromMainFrame());
+
+  const forgotten = (await invokeIpcWithEvent("grants:forget-pick", fromMainFrame())) as {
+    success: boolean;
+  };
+  assert.strictEqual(forgotten.success, true);
+
+  const after = (await invokeIpcWithEvent("grants:create", fromMainFrame(), docs, [
+    { type: "agent", id: "agent-1" },
+  ])) as { success: boolean; error?: string };
+  assert.strictEqual(after.success, false);
+  assert.ok(after.error!.includes("not chosen in this window"));
+  assert.strictEqual(listGrants().length, 0);
+});
+
+check("only the folder picked last is grantable", async () => {
+  // One pending pick, not a growing set: picking again replaces it, so an
+  // earlier folder cannot be granted after the user has moved on from it.
+  const docs = dirIn(home, "docs");
+  const notes = dirIn(home, "notes");
+  setOpenDialogResult({ canceled: false, filePaths: [docs] });
+  await invokeIpcWithEvent("grants:pick-folder", fromMainFrame());
+  setOpenDialogResult({ canceled: false, filePaths: [notes] });
+  await invokeIpcWithEvent("grants:pick-folder", fromMainFrame());
+
+  const stale = (await invokeIpcWithEvent("grants:create", fromMainFrame(), docs, [
+    { type: "agent", id: "agent-1" },
+  ])) as { success: boolean };
+  assert.strictEqual(stale.success, false, "the folder picked first is no longer grantable");
+
+  const current = (await invokeIpcWithEvent("grants:create", fromMainFrame(), notes, [
+    { type: "agent", id: "agent-1" },
+  ])) as { success: boolean };
+  assert.strictEqual(current.success, true);
+});
+
+check("a create with no holders does not burn the pick", async () => {
+  // It is not an attempt to grant, so it must not cost the user another trip
+  // through the picker.
+  const docs = dirIn(home, "docs");
+  setOpenDialogResult({ canceled: false, filePaths: [docs] });
+  await invokeIpcWithEvent("grants:pick-folder", fromMainFrame());
+
+  const empty = (await invokeIpcWithEvent("grants:create", fromMainFrame(), docs, [])) as {
+    success: boolean;
+    error?: string;
+  };
+  assert.strictEqual(empty.success, false);
+  assert.ok(empty.error!.includes("At least one holder"));
+
+  const then = (await invokeIpcWithEvent("grants:create", fromMainFrame(), docs, [
+    { type: "agent", id: "agent-1" },
+  ])) as { success: boolean };
+  assert.strictEqual(then.success, true, "the same pick still works");
 });
 
 check("a pick is spent on use, not good for the rest of the session", async () => {

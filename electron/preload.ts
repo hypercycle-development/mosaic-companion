@@ -404,6 +404,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
     list: () => ipcRenderer.invoke("grants:list"),
     revoke: (id: string) => ipcRenderer.invoke("grants:revoke", id),
     pickFolder: () => ipcRenderer.invoke("grants:pick-folder"),
+    // Call this when the user backs out of naming holders: the pick is
+    // permission for the grant they were making, and they stopped making it.
+    forgetPick: () => ipcRenderer.invoke("grants:forget-pick"),
     create: (folder: string, holders: { type: string; id: string }[]) =>
       ipcRenderer.invoke("grants:create", folder, holders),
   },
