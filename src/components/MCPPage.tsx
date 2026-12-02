@@ -27,19 +27,10 @@ interface OsStatus {
   pluginName?: string;
 }
 
-interface MCPPlugin {
-  id: string;
-  name: string;
-  description?: string;
-  transport: "stdio" | "http";
-  command?: string;
-  args?: string[];
-  role?: string;
-  env?: Record<string, string>;
-  url?: string;
-  apiKey?: string;
-  autoConnect?: boolean;
-}
+// The record as the main process stores it, imported rather than mirrored:
+// `apiKey` and `env` may each hold a key-store reference instead of a value,
+// and a copy of the type here would have to be remembered to say so.
+import type { MCPPlugin } from "../../electron/integrations/mcp/plugin";
 
 interface MCPTool {
   name: string;

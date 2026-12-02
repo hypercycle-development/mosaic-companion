@@ -44,20 +44,14 @@ export interface MCPServerConfig {
   apiKey?: string;
 }
 
-export interface MCPPlugin {
-  id: string;
-  name: string;
-  description?: string;
-  transport: "stdio" | "http";
-  command?: string;
-  args?: string[];
-  env?: Record<string, string>;
-  url?: string;
-  apiKey?: string;
-  autoConnect?: boolean;
-  /** Optional role — "os" routes through os:call IPC handlers */
-  role?: string;
-}
+/**
+ * Re-exported rather than re-declared. These channels carry the record as it is
+ * stored, so `apiKey` and `env` may each hold a `sec:v1:` reference instead of
+ * a value — which a hand-kept copy of the type stopped saying the moment the
+ * key store landed.
+ */
+import type { MCPPlugin } from "./plugin";
+export type { MCPPlugin };
 
 export interface MCPServer {
   name: string;
