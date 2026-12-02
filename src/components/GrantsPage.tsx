@@ -137,8 +137,10 @@ const GrantRowView: React.FC<{
           <span title={row.grantedAt}>Granted {formatDate(row.grantedAt)}</span>
           <span>{limits.length === 0 ? "No added limits" : limits.join(" · ")}</span>
           {row.nesting.contains > 0 && (
+            // "narrower" was wrong: the count is of grants inside this one
+            // whatever their scope, and a contained grant may well be wider.
             <span>
-              Contains {row.nesting.contains} narrower grant{row.nesting.contains === 1 ? "" : "s"}
+              Contains {row.nesting.contains} other grant{row.nesting.contains === 1 ? "" : "s"}
             </span>
           )}
           {row.nesting.inside && !row.nesting.narrowsParent && <span>Inside a wider grant</span>}
