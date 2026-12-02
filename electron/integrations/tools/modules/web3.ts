@@ -875,8 +875,23 @@ const web3Tools: ToolDefinition[] = [
   },
   {
     name: "delete-wallet",
-    description: "Delete the stored Ethereum private key.",
-    handler: async () => ({ success: deleteWalletKey() }),
+    description:
+      "Delete the stored Ethereum private key. Only the user can do this, from Web3 settings; " +
+      "a call attributed to an agent is refused.",
+    handler: async (_args, context) => {
+      // Irreversible, and potentially the loss of real funds. An agent does not
+      // get to do it until agents handle their own wallets well enough to own
+      // the consequences. `resolvedAgentId` is written in the main process from
+      // an open turn, so it is set exactly when a call belongs to an agent; the
+      // settings screen's own call carries no turn and is unaffected.
+      if (context?.resolvedAgentId) {
+        return {
+          success: false,
+          error: "Deleting the wallet is not something an agent may do. The user can do it in Web3 settings.",
+        };
+      }
+      return { success: deleteWalletKey() };
+    },
   },
   {
     name: "wallet-exists",
