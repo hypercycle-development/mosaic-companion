@@ -30,9 +30,10 @@ let mainWindow: BrowserWindow | null = null;
 /**
  * Why a plugin cannot be connected right now, in words for the user, or null.
  *
- * Must never contain "not found": `executeToolCall` retries any registry error
- * holding that substring against MCP, so a refusal saying it would re-run the
- * call by another route.
+ * This used to have to avoid the substring "not found", because
+ * `executeToolCall` retried any registry error holding it against MCP — so a
+ * refusal that said it re-ran the call by another route. Dispatch now routes by
+ * the lists the renderer holds, so the wording is no longer load-bearing.
  */
 function secretRefusal(plugin: MCPPlugin, secrets: PluginSecrets): string | null {
   if (secrets.unreadable.length === 0) return null;

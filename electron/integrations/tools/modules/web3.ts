@@ -562,7 +562,18 @@ const web3Tools: ToolDefinition[] = [
 
       const tokenSymbol = (args.token as string).toUpperCase();
       const token = findToken(tokenSymbol);
-      if (!token) return { success: false, error: `Token "${tokenSymbol}" not found. Add it in Web3 settings first.` };
+      // Addressed to the agent that receives it, which cannot open a settings
+      // screen: name what it may do instead, and do not imply the settings
+      // panel is the only route to a token when this module also looks one up
+      // on-chain.
+      if (!token)
+        return {
+          success: false,
+          error:
+            `"${tokenSymbol}" is not in this wallet's token list, so no transfer was made. ` +
+            `Look it up with lookup_token_onchain if you have its contract address, ` +
+            `or ask the user to add it in Web3 settings.`,
+        };
       if (token.isNative) return { success: false, error: "Use transfer_eth for native ETH transfers." };
 
       const amount = parseFloat(args.amount as string);

@@ -66,11 +66,118 @@ function extractMosaicMediaUrls(text: string): string[] {
   return matches ?? [];
 }
 
+// =============================================================================
+// Routing
+// =============================================================================
+
+/**
+ * Who owns which tool name, as the renderer sees it right now.
+ *
+ * A `null` list means that side could not be asked, which is different from an
+ * empty one: empty says "nothing of this kind is here", null says "unknown".
+ */
+export interface DispatchTargets {
+  /** Built-in registry module names, or null if the registry could not be asked. */
+  builtinModules: string[] | null;
+  /** Connected MCP server names, or null if the list could not be fetched. */
+  mcpServers: string[] | null;
+}
+
+export type ToolRoute =
+  /** `fallBackToMcp` is only ever true when neither list could be read. */
+  | { to: "builtin"; fallBackToMcp: boolean }
+  | { to: "mcp" }
+  | { to: "none"; error: string };
+
+/**
+ * Decide which dispatcher a call addressed to `server` belongs to.
+ *
+ * The model is told which server owns each tool, in both halves of the prompt.
+ * This is the lookup that keeps that information: route by the lists the
+ * renderer already holds, so a domain refusal is never mistaken for a routing
+ * answer whatever words it happens to use.
+ *
+ * Built-in wins a name collision, which is the precedence that already held.
+ * A collision means an MCP server of that name is unreachable by name, and the
+ * real fix for that is identity — dispatch keyed on the uuid every plugin is
+ * already minted — not a tie-break here.
+ */
+export function routeToolCall(server: string, targets: DispatchTargets): ToolRoute {
+  const { builtinModules, mcpServers } = targets;
+  const isBuiltin = builtinModules?.includes(server) === true;
+  const isMcp = mcpServers?.includes(server) === true;
+
+  if (isBuiltin && isMcp) {
+    console.warn(
+      `[ActionParser] "${server}" names both a built-in module and an MCP server; routing to the built-in one.`,
+    );
+  }
+
+  if (isBuiltin) return { to: "builtin", fallBackToMcp: false };
+  if (isMcp) return { to: "mcp" };
+
+  // Known not to be here. Say so once, to the caller that can act on it.
+  if (builtinModules !== null && mcpServers !== null) {
+    const known = [...builtinModules, ...mcpServers];
+    return {
+      to: "none",
+      error:
+        known.length > 0
+          ? `No tool provider called "${server}" is available. These are: ${known.join(", ")}. ` +
+            `Use one of those, or tell the user that "${server}" is not connected.`
+          : `No tool provider called "${server}" is available, and no others are either. ` +
+            `Tell the user no tools are connected.`,
+    };
+  }
+
+  // One list is unknown, so absence from the other proves nothing: try the
+  // side that could not be asked rather than refusing on half the picture.
+  if (builtinModules === null && mcpServers !== null) return { to: "builtin", fallBackToMcp: false };
+  if (mcpServers === null && builtinModules !== null) return { to: "mcp" };
+
+  // Neither list could be read. Keep the old order, but let only the
+  // registry's `reason` field — never its wording — move the call on.
+  return { to: "builtin", fallBackToMcp: true };
+}
+
+/** Ask both sides what they own. Either may fail; a failure is null, not empty. */
+async function readDispatchTargets(): Promise<DispatchTargets> {
+  const api = (window as any).electronAPI;
+
+  let builtinModules: string[] | null = null;
+  try {
+    const modules = await api?.tools?.listModules?.();
+    if (Array.isArray(modules)) {
+      builtinModules = modules
+        .map((m: { name?: unknown }) => m?.name)
+        .filter((name: unknown): name is string => typeof name === "string");
+    }
+  } catch (e) {
+    console.warn("[ActionParser] Could not list built-in modules:", e);
+  }
+
+  let mcpServers: string[] | null = null;
+  try {
+    const servers = await api?.mcpAPI?.listServers?.();
+    if (Array.isArray(servers)) {
+      mcpServers = servers
+        .map((s: { name?: unknown }) => s?.name)
+        .filter((name: unknown): name is string => typeof name === "string");
+    }
+  } catch (e) {
+    console.warn("[ActionParser] Could not list MCP servers:", e);
+  }
+
+  return { builtinModules, mcpServers };
+}
+
 /**
  * Execute a tool call.
  *
- * Routes to the built-in ToolRegistry first (Gmail, Web3, Vault, WASM tools).
- * Falls back to MCP servers if the module isn't found in the registry.
+ * Routes by name to the built-in ToolRegistry (Gmail, Web3, Vault, Folders,
+ * WASM tools) or to a connected MCP server — see `routeToolCall`. It does not
+ * try one and fall through to the other on an error, which is what let a
+ * refused call be delivered somewhere it was never addressed to.
  *
  * `turnHandle` comes from `electronAPI.turns.open` and is what the main
  * process resolves the calling agent from — `agentId` is only a claim. Calling
@@ -89,42 +196,60 @@ export async function executeToolCall(
   const { server, tool, args } = action.params;
   const context = agentId || turnHandle ? { agentId, turnHandle } : undefined;
 
-  // 1. Try built-in ToolRegistry first
-  try {
-    const fullToolName = `${server}:${tool}`;
-    const registryResult = await (window as any).electronAPI?.tools?.execute?.(fullToolName, args || {}, context);
-    if (registryResult && registryResult.success !== undefined) {
-      if (registryResult.success) {
-        const data = registryResult.data;
-        // If data is an object with ui blocks, extract them
-        let uiBlocks: import("../components/tool-ui/types").ToolUIBlock[] | undefined;
-        let textData = data;
-        if (data && typeof data === "object" && !Array.isArray(data) && "ui" in (data as Record<string, unknown>)) {
-          const obj = data as Record<string, unknown>;
-          uiBlocks = obj.ui as import("../components/tool-ui/types").ToolUIBlock[];
-          // Remove ui from the data sent to the agent (it's for rendering, not for LLM)
-          const { ui: _, ...rest } = obj;
-          textData = Object.keys(rest).length > 0 ? rest : data;
-        }
-        // Also check top-level ui field on registryResult
-        if (!uiBlocks && registryResult.ui) {
-          uiBlocks = registryResult.ui;
-        }
-        const text = typeof textData === "string" ? textData : JSON.stringify(textData);
-        return { text, uiBlocks, displayHint: registryResult.displayHint };
-      }
-      // "not found" means the module doesn't exist in the registry — try MCP
-      if (registryResult.error?.includes("not found")) {
-        // Fall through to MCP
-      } else {
-        return { text: `Error: ${registryResult.error}` };
-      }
-    }
-  } catch (e) {
-    console.warn(`[ActionParser] Built-in tool ${server}:${tool} failed, trying MCP:`, e);
+  const route = routeToolCall(server, await readDispatchTargets());
+  if (route.to === "none") {
+    return { text: route.error };
   }
 
-  // 2. Fall back to MCP server
+  // 1. The built-in ToolRegistry, if the name is one of its modules
+  if (route.to === "builtin") {
+    try {
+      const fullToolName = `${server}:${tool}`;
+      const registryResult = await (window as any).electronAPI?.tools?.execute?.(fullToolName, args || {}, context);
+      if (registryResult && registryResult.success !== undefined) {
+        if (registryResult.success) {
+          const data = registryResult.data;
+          // If data is an object with ui blocks, extract them
+          let uiBlocks: import("../components/tool-ui/types").ToolUIBlock[] | undefined;
+          let textData = data;
+          if (data && typeof data === "object" && !Array.isArray(data) && "ui" in (data as Record<string, unknown>)) {
+            const obj = data as Record<string, unknown>;
+            uiBlocks = obj.ui as import("../components/tool-ui/types").ToolUIBlock[];
+            // Remove ui from the data sent to the agent (it's for rendering, not for LLM)
+            const { ui: _, ...rest } = obj;
+            textData = Object.keys(rest).length > 0 ? rest : data;
+          }
+          // Also check top-level ui field on registryResult
+          if (!uiBlocks && registryResult.ui) {
+            uiBlocks = registryResult.ui;
+          }
+          const text = typeof textData === "string" ? textData : JSON.stringify(textData);
+          return { text, uiBlocks, displayHint: registryResult.displayHint };
+        }
+        // A failure here is this module's answer, not a routing hint: the name
+        // was looked up before the call. The one exception is the degraded case
+        // where neither list could be read, and there the structured `reason`
+        // decides — never the sentence.
+        if (route.fallBackToMcp === true && registryResult.reason === "no-such-module") {
+          // Fall through to MCP
+        } else {
+          return { text: `Error: ${registryResult.error}` };
+        }
+      } else if (route.fallBackToMcp === false) {
+        // Addressed here, and this is all there is to say about it. Carrying
+        // the call on to MCP is the behaviour being removed.
+        return { text: `Error calling tool ${tool}: the "${server}" module returned no result.` };
+      }
+    } catch (e) {
+      if (route.fallBackToMcp === false) {
+        console.warn(`[ActionParser] Built-in tool ${server}:${tool} failed:`, e);
+        return { text: `Error calling tool ${tool}: ${(e as Error).message}` };
+      }
+      console.warn(`[ActionParser] Built-in tool ${server}:${tool} failed, trying MCP:`, e);
+    }
+  }
+
+  // 2. An MCP server
   try {
     const result = await window.electronAPI.mcpAPI.callTool(server, tool, args);
     if (result.success) {

@@ -9,9 +9,10 @@
  * it: no grant, denied path, hidden name, wrong type, nothing there. A caller
  * that could tell those apart could use this tool to map the disk.
  *
- * The refusal must not contain "not found": the renderer retries a registry
- * error containing that substring against MCP, which would re-run the call by
- * another route.
+ * The refusal used to have to avoid the substring "not found", because the
+ * renderer retried any registry error containing it against MCP. It routes by
+ * name now, so that constraint is gone — but the one-sentence rule above is
+ * not, and it is the reason this module says so little.
  */
 
 import path from "path";

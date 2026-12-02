@@ -26,9 +26,13 @@ import type {
 // =============================================================================
 
 /**
- * Refusal for a `turnHandle` that does not resolve. Must not contain the
- * substring "not found": `executeToolCall` in `src/services/ActionParser.ts`
- * treats that as "no such module here" and retries the call against MCP.
+ * Refusal for a `turnHandle` that does not resolve.
+ *
+ * It used to matter that this sentence avoid the substring "not found":
+ * `executeToolCall` read that as "no such module here" and retried the call
+ * against MCP. It no longer does — it routes by the module and server lists it
+ * holds, and reads `reason` rather than the sentence — so the wording here is
+ * free. Keep it clear for the model that receives it rather than for a parser.
  */
 const UNRESOLVED_TURN_ERROR =
   "Tool call refused: its turn is expired, closed, or was opened by another window.";
@@ -171,7 +175,7 @@ export class ToolRegistry {
     const mod = this.modules.get(moduleName);
     if (!mod) {
       console.log(`[ToolRegistry] Module "${moduleName}" not found. Available: [${Array.from(this.modules.keys()).join(", ")}]`);
-      return { success: false, error: `Module "${moduleName}" not found` };
+      return { success: false, error: `Module "${moduleName}" not found`, reason: "no-such-module" };
     }
 
     const tool = mod.tools.find((t) => t.name === toolName);
@@ -179,6 +183,7 @@ export class ToolRegistry {
       return {
         success: false,
         error: `Tool "${toolName}" not found in module "${moduleName}"`,
+        reason: "no-such-tool",
       };
     }
 

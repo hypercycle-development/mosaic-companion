@@ -53,11 +53,24 @@ export interface ToolDefinition {
   handler: (args: Record<string, unknown>, context?: ExecutionContext) => Promise<ToolResult>;
 }
 
+/**
+ * Why a registry call failed, as a field rather than as prose.
+ *
+ * `no-such-module` means nobody here owns that name, and is the only value
+ * that says anything about routing; `no-such-tool` means the module owns the
+ * name and the tool inside it does not. A caller reads this field and never
+ * the error sentence — reading the sentence is what let a domain refusal
+ * containing the words "not found" be taken for a routing answer.
+ */
+export type ToolFailureReason = "no-such-module" | "no-such-tool";
+
 /** Result returned by any tool handler */
 export interface ToolResult {
   success: boolean;
   data?: unknown;
   error?: string;
+  /** Set by the registry, never by a tool handler. See ToolFailureReason. */
+  reason?: ToolFailureReason;
   /** Optional UI blocks for visual rendering (WASM tools) */
   ui?: unknown[];
   /** How the agent should handle this response: "display" (UI is the answer) or "analyze" (agent comments) */
