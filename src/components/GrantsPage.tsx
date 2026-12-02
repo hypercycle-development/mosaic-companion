@@ -308,6 +308,10 @@ export const GrantsPage: React.FC = () => {
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [view, setView] = useState<View>("holder");
   const [loading, setLoading] = useState(true);
+  /** False when the last load did not answer. The empty state is not shown
+   * then: "nothing is shared" about records we could not read is a false
+   * statement, and the banner above it is the true one. */
+  const [reachable, setReachable] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [picked, setPicked] = useState<{ path: string; shortPath: string } | null>(null);
@@ -319,10 +323,13 @@ export const GrantsPage: React.FC = () => {
     const error = failure(result);
     // A refusal is never read as an empty list: that would tell the user they
     // had granted nothing, which is a false statement rather than a missing one.
-    if (error) setNotice(error);
-    else {
+    if (error) {
+      setNotice(error);
+      setReachable(false);
+    } else {
       setRows((result as { rows?: GrantRow[] }).rows ?? []);
       setNotice(null);
+      setReachable(true);
     }
     setLoading(false);
   }, []);
@@ -520,7 +527,7 @@ export const GrantsPage: React.FC = () => {
           <Loader2 size={14} className="animate-spin" />
           Reading the grant records…
         </div>
-      ) : rows.length === 0 ? (
+      ) : !reachable ? null : rows.length === 0 ? (
         <div className="p-6 rounded-xl border border-gray-800 bg-gray-900/40 text-center space-y-1">
           <p className="text-sm text-gray-300">Nothing outside MosAIc is shared yet.</p>
           <p className="text-xs text-gray-500">
