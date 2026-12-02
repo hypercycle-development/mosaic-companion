@@ -1,0 +1,193 @@
+/**
+ * The key store's channels.
+ *
+ * `get` has none and never will: reading a secret is something the main
+ * process does on a caller's behalf, not something a renderer asks for. What
+ * is here is the part the user drives — unlocking, setting a passphrase,
+ * making a backup, and revealing a wallet key.
+ *
+ * Every channel answers only the main window's main frame, by identity rather
+ * than by id, so a subframe or an add-on webview reaches none of them.
+ *
+ * The backup is written to disk by this process. Handing its bytes to the
+ * renderer would put a file that decrypts to the user's keys into a context
+ * that has no business holding one, for no gain — the renderer only ever
+ * needed to choose where it goes.
+ */
+
+import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from "electron";
+import fs from "fs";
+import { getErrorMessage } from "../utils";
+import {
+  backupReadiness,
+  exportPortable,
+  inspectPortable,
+  reveal,
+  setBackupPassphrase,
+} from "./backup";
+import {
+  hasPassphraseWrap,
+  isExposed,
+  listEntryIds,
+  lock,
+  rewrapExposed,
+  status,
+  unlock,
+  unopenableReason,
+} from "./store";
+
+function isMainFrameOfMainWindow(event: IpcMainInvokeEvent, mainWindow: BrowserWindow | null): boolean {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (event.sender !== mainWindow.webContents) return false;
+  return event.senderFrame === event.sender.mainFrame;
+}
+
+export interface KeystoreState {
+  status: ReturnType<typeof status>;
+  /** The data key is protected by something that is not protection. */
+  exposed: boolean;
+  /** A backup is possible, or would be once a passphrase is set. */
+  hasPassphrase: boolean;
+  /** Ids only — what a backup would contain, and what is locked away. */
+  entries: string[];
+  /** Present only when nothing here can open the store. */
+  unopenable?: ReturnType<typeof unopenableReason>;
+}
+
+export function keystoreState(): KeystoreState {
+  const current = status();
+  return {
+    status: current,
+    exposed: isExposed(),
+    hasPassphrase: hasPassphraseWrap(),
+    entries: listEntryIds(),
+    ...(current === "unopenable" ? { unopenable: unopenableReason() } : {}),
+  };
+}
+
+export function registerKeystoreIpc(getMainWindow: () => BrowserWindow | null): void {
+  const guard = (event: IpcMainInvokeEvent): boolean => isMainFrameOfMainWindow(event, getMainWindow());
+  const refuse = { ok: false as const, reason: "Not available here" };
+
+  ipcMain.handle("secrets:state", (event) => {
+    if (!guard(event)) return refuse;
+    return { ok: true, state: keystoreState() };
+  });
+
+  ipcMain.handle("secrets:unlock", (event, passphrase: unknown) => {
+    if (!guard(event)) return refuse;
+    // `undefined` is the silent keychain attempt; a string is the user's
+    // passphrase. Anything else is neither.
+    if (passphrase !== undefined && typeof passphrase !== "string") {
+      return { ok: false, reason: "A passphrase must be text" };
+    }
+    const result = unlock(passphrase as string | undefined);
+    return { ok: result === "unlocked", state: keystoreState() };
+  });
+
+  ipcMain.handle("secrets:lock", (event) => {
+    if (!guard(event)) return refuse;
+    lock();
+    return { ok: true, state: keystoreState() };
+  });
+
+  ipcMain.handle("secrets:set-passphrase", (event, passphrase: unknown) => {
+    if (!guard(event)) return refuse;
+    if (typeof passphrase !== "string") return { ok: false, reason: "A passphrase must be text" };
+    const result = setBackupPassphrase(passphrase);
+    return { ...result, state: keystoreState() };
+  });
+
+  /** The way out of a store wrapped by something that is not protection. */
+  ipcMain.handle("secrets:rewrap", (event, passphrase: unknown) => {
+    if (!guard(event)) return refuse;
+    if (typeof passphrase !== "string") return { ok: false, reason: "A passphrase must be text" };
+    const result = rewrapExposed(passphrase);
+    return result.ok === true
+      ? { ok: true, state: keystoreState() }
+      : { ok: false, reason: result.reason, state: keystoreState() };
+  });
+
+  ipcMain.handle("secrets:backup-readiness", (event) => {
+    if (!guard(event)) return refuse;
+    return { ok: true, readiness: backupReadiness() };
+  });
+
+  /**
+   * Written here, not handed back. The renderer chooses the destination and
+   * never holds the bytes.
+   */
+  ipcMain.handle("secrets:export", async (event) => {
+    if (!guard(event)) return refuse;
+    const window = getMainWindow();
+    if (!window) return { ok: false, reason: "No window" };
+
+    const exported = exportPortable();
+    if (exported.ok !== true) return { ok: false, reason: exported.reason };
+
+    const chosen = await dialog.showSaveDialog(window, {
+      title: "Save a backup of your keys",
+      defaultPath: `mosaic-keys-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: "Mosaic key backup", extensions: ["json"] }],
+    });
+    if (chosen.canceled || !chosen.filePath) return { ok: false, cancelled: true };
+
+    try {
+      fs.writeFileSync(chosen.filePath, exported.contents, { mode: 0o600 });
+    } catch (error) {
+      return { ok: false, reason: getErrorMessage(error) };
+    }
+    return { ok: true, path: chosen.filePath, entries: exported.entries };
+  });
+
+  /** Read here for the same reason: the renderer picks the file, not the bytes. */
+  ipcMain.handle("secrets:inspect-backup", async (event, passphrase: unknown) => {
+    if (!guard(event)) return refuse;
+    if (typeof passphrase !== "string") return { ok: false, reason: "A passphrase must be text" };
+    const window = getMainWindow();
+    if (!window) return { ok: false, reason: "No window" };
+
+    const chosen = await dialog.showOpenDialog(window, {
+      title: "Check a backup",
+      properties: ["openFile"],
+      filters: [{ name: "Mosaic key backup", extensions: ["json"] }],
+    });
+    if (chosen.canceled || chosen.filePaths.length === 0) return { ok: false, cancelled: true };
+
+    let contents: string;
+    try {
+      contents = fs.readFileSync(chosen.filePaths[0], "utf8");
+    } catch (error) {
+      return { ok: false, reason: getErrorMessage(error) };
+    }
+    return { ok: true, summary: inspectPortable(contents, passphrase) };
+  });
+
+  /**
+   * A reveal asks the user again, here, at the moment of revealing. A
+   * confirmation the renderer collected earlier is a confirmation this process
+   * cannot verify happened.
+   */
+  ipcMain.handle("secrets:reveal", async (event, id: unknown) => {
+    if (!guard(event)) return refuse;
+    if (typeof id !== "string") return { ok: false, reason: "An entry id is required" };
+    const window = getMainWindow();
+    if (!window) return { ok: false, reason: "No window" };
+
+    const answer = await dialog.showMessageBox(window, {
+      type: "warning",
+      buttons: ["Show the key", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      title: "Show this key?",
+      message: "Show your wallet key on screen?",
+      detail:
+        "Anyone who can see your screen, or any software recording it, will see the key. " +
+        "Write it down somewhere safe and close this as soon as you have.",
+    });
+    if (answer.response !== 0) return { ok: false, cancelled: true };
+
+    const result = reveal(id);
+    return result.ok === true ? { ok: true, value: result.value } : { ok: false, reason: result.reason };
+  });
+}

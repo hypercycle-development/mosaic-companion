@@ -73,6 +73,7 @@ import { closeTurn, closeTurnsForSender, openTurn } from "./turns";
 import { loadGrants } from "./grants";
 import { forgetPicksForSender, registerGrantsIpc } from "./grants/surface";
 import { startKeystore } from "./keystore/startup";
+import { registerKeystoreIpc } from "./keystore/ipc";
 import { lock as lockKeystore } from "./keystore/store";
 import { ADDON_SCHEME_PRIVILEGE, registerAddonProtocolHandler } from "./addons/protocol";
 import { registerAddonApi } from "./addons/api/index";
@@ -624,6 +625,7 @@ app.whenReady().then(() => {
   // unless there is something to move into it, and no prompt is raised here.
   loadGrants();
   registerGrantsIpc(() => mainWindow);
+  registerKeystoreIpc(() => mainWindow);
   try {
     const keystore = startKeystore();
     console.log(

@@ -229,6 +229,12 @@ export interface OpenDialogResultStub {
  */
 export const dialog = {
   showOpenDialog: async (): Promise<OpenDialogResultStub> => ({ canceled: true, filePaths: [] }),
+  showSaveDialog: async (): Promise<{ canceled: boolean; filePath?: string }> => ({
+    canceled: true,
+    filePath: undefined,
+  }),
+  // Defaults to the cancel button: a test meaning "the user agreed" says so.
+  showMessageBox: async (): Promise<{ response: number }> => ({ response: 1 }),
 };
 
 export function setOpenDialogResult(result: OpenDialogResultStub): void {
@@ -237,4 +243,15 @@ export function setOpenDialogResult(result: OpenDialogResultStub): void {
 
 export function resetDialog(): void {
   dialog.showOpenDialog = async () => ({ canceled: true, filePaths: [] });
+  dialog.showSaveDialog = async () => ({ canceled: true, filePath: undefined });
+  dialog.showMessageBox = async () => ({ response: 1 });
+}
+
+export function setSaveDialogResult(result: { canceled: boolean; filePath?: string }): void {
+  dialog.showSaveDialog = async () => result;
+}
+
+/** 0 is the first button. The default refuses, so a test must opt in. */
+export function setMessageBoxResponse(response: number): void {
+  dialog.showMessageBox = async () => ({ response });
 }

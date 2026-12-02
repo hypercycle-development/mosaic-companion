@@ -1,0 +1,248 @@
+/**
+ * The key store's channels. Run with:
+ *
+ *   npx esbuild tests/keystore/ipc.test.ts --bundle --platform=node \
+ *     --alias:electron=./tests/stubs/electron.ts \
+ *     --outfile=dist/keystore-ipc.test.cjs && node dist/keystore-ipc.test.cjs
+ *
+ * Two properties. **No channel answers anything but the main window's main
+ * frame** — a subframe of the right window and an add-on webview both get
+ * nothing. And **a reveal asks again, here**: a confirmation the renderer
+ * collected earlier is one this process cannot verify happened, so the dialog
+ * is raised at the moment of revealing and a cancel returns nothing.
+ */
+
+import assert from "assert";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import {
+  resetUserData,
+  resetSafeStorage,
+  enableStubRoundTrip,
+  resetIpcMain,
+  resetDialog,
+  invokeIpcWithEvent,
+  makeWindowStub,
+  setSaveDialogResult,
+  setMessageBoxResponse,
+  type BrowserWindowStub,
+} from "../stubs/electron";
+import {
+  createStore,
+  initCredentialStore,
+  lock,
+  put,
+  resetCredentialStoreForTest,
+} from "../../electron/keystore/store";
+import { registerKeystoreIpc } from "../../electron/keystore/ipc";
+
+let passed = 0;
+const pending: { name: string; fn: () => Promise<void> | void }[] = [];
+const check = (name: string, fn: () => Promise<void> | void) => pending.push({ name, fn });
+
+let window_: BrowserWindowStub;
+let scratch = "";
+
+const fromMainFrame = () => ({
+  sender: window_.webContents,
+  senderFrame: window_.webContents.mainFrame,
+});
+const fromElsewhere = () => ({ sender: { id: 99, mainFrame: {} }, senderFrame: {} });
+const fromSubframe = () => ({ sender: window_.webContents, senderFrame: { name: "iframe" } });
+
+function reset(): void {
+  resetUserData();
+  resetSafeStorage();
+  enableStubRoundTrip();
+  resetCredentialStoreForTest();
+  resetIpcMain();
+  resetDialog();
+  initCredentialStore();
+  window_ = makeWindowStub(11);
+  registerKeystoreIpc(() => window_ as never);
+  if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
+  scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mosaic-backup-"));
+}
+
+console.log("\nkey store channels");
+
+check("no channel answers anything but the main window's main frame", async () => {
+  createStore();
+  for (const [channel, args] of [
+    ["secrets:state", []],
+    ["secrets:unlock", ["a passphrase"]],
+    ["secrets:lock", []],
+    ["secrets:set-passphrase", ["a good long passphrase"]],
+    ["secrets:rewrap", ["a good long passphrase"]],
+    ["secrets:backup-readiness", []],
+    ["secrets:export", []],
+    ["secrets:inspect-backup", ["a good long passphrase"]],
+    ["secrets:reveal", ["wallet:evm"]],
+  ] as [string, unknown[]][]) {
+    for (const event of [fromElsewhere(), fromSubframe()]) {
+      const result = (await invokeIpcWithEvent(channel, event, ...args)) as { ok: boolean };
+      assert.strictEqual(result.ok, false, `${channel} answered a sender it should not have`);
+    }
+  }
+});
+
+check("the state says what it is and what it would take to back it up", async () => {
+  createStore();
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
+  const result = (await invokeIpcWithEvent("secrets:state", fromMainFrame())) as {
+    ok: boolean;
+    state: { status: string; hasPassphrase: boolean; entries: string[]; exposed: boolean };
+  };
+  assert.strictEqual(result.state.status, "unlocked");
+  assert.strictEqual(result.state.hasPassphrase, false, "so a backup is not possible yet");
+  assert.strictEqual(result.state.exposed, false);
+  assert.deepStrictEqual(result.state.entries, ["agent:a1:apiKey"], "ids, never values");
+});
+
+check("unlocking and locking go through, and nonsense does not", async () => {
+  createStore();
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
+
+  const locked = (await invokeIpcWithEvent("secrets:lock", fromMainFrame())) as {
+    state: { status: string };
+  };
+  assert.strictEqual(locked.state.status, "locked");
+
+  const bad = (await invokeIpcWithEvent("secrets:unlock", fromMainFrame(), 42)) as { ok: boolean };
+  assert.strictEqual(bad.ok, false);
+
+  const opened = (await invokeIpcWithEvent("secrets:unlock", fromMainFrame())) as {
+    ok: boolean;
+    state: { status: string };
+  };
+  assert.strictEqual(opened.ok, true, "a keychain store opens with no passphrase");
+  assert.strictEqual(opened.state.status, "unlocked");
+});
+
+check("setting a passphrase makes a backup possible", async () => {
+  createStore();
+  const before = (await invokeIpcWithEvent("secrets:backup-readiness", fromMainFrame())) as {
+    readiness: { ready: boolean; needsPassphrase: boolean };
+  };
+  assert.strictEqual(before.readiness.ready, false);
+  assert.strictEqual(before.readiness.needsPassphrase, true);
+
+  const set = (await invokeIpcWithEvent(
+    "secrets:set-passphrase",
+    fromMainFrame(),
+    "a good long passphrase",
+  )) as { ok: boolean; state: { hasPassphrase: boolean } };
+  assert.strictEqual(set.ok, true);
+  assert.strictEqual(set.state.hasPassphrase, true);
+});
+
+check("the backup is written here, and its bytes never go back to the caller", async () => {
+  createStore();
+  put("wallet:evm", "wallet-key", "the seed words", { revealable: true });
+  await invokeIpcWithEvent("secrets:set-passphrase", fromMainFrame(), "a good long passphrase");
+
+  const target = path.join(scratch, "backup.json");
+  setSaveDialogResult({ canceled: false, filePath: target });
+  const result = (await invokeIpcWithEvent("secrets:export", fromMainFrame())) as {
+    ok: boolean;
+    path?: string;
+    entries?: number;
+    contents?: string;
+  };
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.path, target);
+  assert.strictEqual(result.entries, 1);
+  assert.ok(!("contents" in result), "the file's bytes are not handed back");
+
+  const written = fs.readFileSync(target, "utf8");
+  assert.ok(!written.includes("the seed words"), "and the file holds no plaintext");
+  assert.strictEqual(fs.statSync(target).mode & 0o777, 0o600);
+});
+
+check("a cancelled save writes nothing and says it was cancelled", async () => {
+  createStore();
+  await invokeIpcWithEvent("secrets:set-passphrase", fromMainFrame(), "a good long passphrase");
+  const result = (await invokeIpcWithEvent("secrets:export", fromMainFrame())) as {
+    ok: boolean;
+    cancelled?: boolean;
+  };
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.cancelled, true);
+  assert.deepStrictEqual(fs.readdirSync(scratch), []);
+});
+
+check("an export is refused outright while there is no passphrase", async () => {
+  createStore();
+  setSaveDialogResult({ canceled: false, filePath: path.join(scratch, "backup.json") });
+  const result = (await invokeIpcWithEvent("secrets:export", fromMainFrame())) as {
+    ok: boolean;
+    reason?: string;
+  };
+  assert.strictEqual(result.ok, false);
+  assert.ok(result.reason!.includes("passphrase"));
+  assert.deepStrictEqual(fs.readdirSync(scratch), [], "no file was offered or written");
+});
+
+// ── reveal ──────────────────────────────────────────────────────────────────
+
+check("a reveal asks again and a cancel returns nothing", async () => {
+  createStore();
+  put("wallet:evm", "wallet-key", "the seed words", { revealable: true });
+
+  // The stub's default answer is the cancel button, which is the point.
+  const cancelled = (await invokeIpcWithEvent("secrets:reveal", fromMainFrame(), "wallet:evm")) as {
+    ok: boolean;
+    cancelled?: boolean;
+    value?: string;
+  };
+  assert.strictEqual(cancelled.ok, false);
+  assert.strictEqual(cancelled.cancelled, true);
+  assert.ok(!cancelled.value);
+
+  setMessageBoxResponse(0);
+  const shown = (await invokeIpcWithEvent("secrets:reveal", fromMainFrame(), "wallet:evm")) as {
+    ok: boolean;
+    value?: string;
+  };
+  assert.strictEqual(shown.value, "the seed words");
+});
+
+check("agreeing to the dialog does not reveal something that is not revealable", async () => {
+  createStore();
+  put("agent:a1:apiKey", "agent-api-key", "sk-value", { revealable: true });
+  setMessageBoxResponse(0);
+  const result = (await invokeIpcWithEvent("secrets:reveal", fromMainFrame(), "agent:a1:apiKey")) as {
+    ok: boolean;
+    value?: string;
+  };
+  assert.strictEqual(result.ok, false, "only a wallet key is ever revealable");
+  assert.ok(!result.value);
+});
+
+check("a locked store reveals nothing even with the dialog agreed", async () => {
+  createStore();
+  put("wallet:evm", "wallet-key", "the seed words", { revealable: true });
+  lock();
+  setMessageBoxResponse(0);
+  const result = (await invokeIpcWithEvent("secrets:reveal", fromMainFrame(), "wallet:evm")) as {
+    ok: boolean;
+  };
+  assert.strictEqual(result.ok, false);
+});
+
+(async () => {
+  for (const { name, fn } of pending) {
+    try {
+      reset();
+      await fn();
+      passed += 1;
+      console.log(`  ok  ${name}`);
+    } catch (error) {
+      console.error(`  FAIL ${name}`);
+      console.error(`       ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    }
+  }
+  console.log(`\n${passed} checks passed`);
+})();
