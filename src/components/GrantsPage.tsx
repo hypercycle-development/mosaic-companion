@@ -194,9 +194,24 @@ const GrantRowView: React.FC<{
 // Granting: the folder first, then who gets it
 // =============================================================================
 
+/**
+ * The manifest permission an add-on must have been granted before a folder
+ * grant to it would reach anything. The same string as
+ * `PERMISSION_VOCABULARY`'s entry in `electron/addons/manifest.ts`; the
+ * renderer sees permissions as plain strings, so there is nothing to import.
+ */
+const FOLDER_PERMISSION = "folders:read";
+
 interface Candidate {
   holder: Holder;
   name: string;
+  /**
+   * Whether a folder granted to this holder would actually be served. Every
+   * agent reaches granted folders through its tools; an add-on reaches them
+   * only if it declared `folders:read` and the user allowed it at install.
+   * Offering one that did not would record a promise the app does not keep.
+   */
+  grantable: boolean;
 }
 
 const HolderPicker: React.FC<{
@@ -228,7 +243,8 @@ const HolderPicker: React.FC<{
 
       {candidates.length === 0 ? (
         <p className="text-sm text-gray-500 italic">
-          No agents to grant this to yet. Add an agent in AI Chat first.
+          Nothing to grant this to yet. Add an agent in AI Chat first, or install an add-on that
+          asks for folder access.
         </p>
       ) : (
         <div className="space-y-1 max-h-64 overflow-y-auto">
@@ -370,24 +386,24 @@ export const GrantsPage: React.FC = () => {
       ...agents.map((agent: { id: unknown; name: string }) => ({
         holder: { type: "agent" as const, id: String(agent.id) },
         name: agent.name,
+        grantable: true,
       })),
-      ...addons.map((addon: { id: string; name: string }) => ({
+      ...addons.map((addon: { id: string; name: string; permissions?: unknown }) => ({
         holder: { type: "addon" as const, id: addon.id },
         name: addon.name,
+        grantable:
+          Array.isArray(addon.permissions) && addon.permissions.includes(FOLDER_PERMISSION),
       })),
     ]);
   }, []);
 
   /**
-   * Who a folder may be granted to today, as opposed to whose name a row can
-   * show. Add-ons are in `candidates` so an existing add-on grant reads as a
-   * name rather than an id, and out of this list because NOTHING SERVES ONE:
-   * no add-on path consults the folder mediator, so granting to one would
-   * record a promise the app does not keep. Put them back the moment an add-on
-   * can actually read a granted folder.
+   * Who a folder may be granted to, as opposed to whose name a row can show.
+   * Everything stays in `candidates` so an existing grant reads as a name
+   * rather than an id; only what would really be served is offered.
    */
   const grantable = useMemo(
-    () => candidates.filter((candidate) => candidate.holder.type === "agent"),
+    () => candidates.filter((candidate) => candidate.grantable),
     [candidates],
   );
 
