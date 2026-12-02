@@ -198,10 +198,9 @@ export interface Mediated {
   allowNames: string[];
 }
 
-/** A refusal with no holder is not recorded: there is nobody to record it against. */
-function refuse(holder: Holder | undefined, verb: Verb, target: string, reason: string): null {
+function refuse(holder: Holder, verb: Verb, target: string, reason: string): null {
   console.warn(`[grants/mediator] refused: ${reason}`);
-  if (holder) recordUse({ holder, verb, target, outcome: "refused", reason });
+  recordUse({ holder, verb, target, outcome: "refused", reason });
   return null;
 }
 
@@ -210,7 +209,14 @@ function refuse(holder: Holder | undefined, verb: Verb, target: string, reason: 
  * `seen` and never the path it asked about.
  */
 export function mediate(chain: Holder[], verb: Verb, requested: string): Mediated | null {
+  // Taken first so everything after it has a holder to record against. A call
+  // with no holder is refused here and recorded nowhere, because there is
+  // nobody to record it against.
   const holder = Array.isArray(chain) ? chain[0] : undefined;
+  if (!holder) {
+    console.warn("[grants/mediator] refused: no holder in the chain");
+    return null;
+  }
 
   if (typeof requested !== "string" || !path.isAbsolute(requested)) {
     return refuse(holder, verb, String(requested), "the path is not absolute");
