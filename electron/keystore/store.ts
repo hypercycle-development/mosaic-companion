@@ -98,6 +98,11 @@ function keychainBackend(): string {
   }
 }
 
+/** Whether this machine can protect a store without asking the user. */
+export function keychainAvailable(): boolean {
+  return keychainUsable();
+}
+
 function keychainUsable(): boolean {
   try {
     if (!safeStorage.isEncryptionAvailable()) return false;

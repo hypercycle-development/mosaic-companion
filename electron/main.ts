@@ -70,6 +70,9 @@ import {
 import { grantBucket, declineBucket, revokeBucket, findBucketGrant } from "./addons/state";
 import { installWebviewAttachGuards, ADDON_PRELOAD_PATH, broadcastAddonEvent, getAddonIdForSender } from "./addons/webviews";
 import { closeTurn, closeTurnsForSender, openTurn } from "./turns";
+import { loadGrants } from "./grants";
+import { forgetPicksForSender, registerGrantsIpc } from "./grants/surface";
+import { startKeystore } from "./keystore/startup";
 import { ADDON_SCHEME_PRIVILEGE, registerAddonProtocolHandler } from "./addons/protocol";
 import { registerAddonApi } from "./addons/api/index";
 import { broadcastThemeToAddons } from "./addons/theme";
@@ -301,7 +304,10 @@ function createWindow(urlToLoad: string | null = null): BrowserWindow {
   // below) — the webContents id survives a reload, so without this the new
   // JS context's turns pile up behind handles nothing holds any more.
   const rendererId = win.webContents.id;
-  win.webContents.on("destroyed", () => closeTurnsForSender(rendererId));
+  win.webContents.on("destroyed", () => {
+    closeTurnsForSender(rendererId);
+    forgetPicksForSender(rendererId);
+  });
   win.webContents.on("did-navigate", () => closeTurnsForSender(rendererId));
 
   // Pushed to addon webviews subscribed to "window:focus-changed".
@@ -607,6 +613,30 @@ app.whenReady().then(() => {
       app.on("before-quit", () => clearInterval(syncTimer));
     })
     .catch((e) => console.error("[Addons] Init failed:", e));
+
+  // The grant policy and the key store, before anything that reads either.
+  // Both are read-only on a profile that has neither: no store is created
+  // unless there is something to move into it, and no prompt is raised here.
+  loadGrants();
+  registerGrantsIpc(() => mainWindow);
+  try {
+    const keystore = startKeystore();
+    console.log(
+      `[keystore] ${keystore.status}` +
+        (keystore.created ? ", created" : "") +
+        (keystore.exposed ? ", EXPOSED — the user needs a passphrase" : "") +
+        (keystore.note ? ` — ${keystore.note}` : "") +
+        (keystore.migrated ? `, moved ${keystore.migrated.agents.moved} agent key(s)` : ""),
+    );
+    if (keystore.migrated && keystore.migrated.agents.unreadable.length > 0) {
+      console.warn(
+        `[keystore] these agents' keys were already unreadable and must be entered again: ` +
+          keystore.migrated.agents.unreadable.join(", "),
+      );
+    }
+  } catch (e) {
+    console.error("[keystore] startup failed:", e);
+  }
 
   // Now auto-connect MCP plugins (with correct env already set)
   initPlugins().catch((e) => console.error("[MCP] Plugin init failed:", e));
