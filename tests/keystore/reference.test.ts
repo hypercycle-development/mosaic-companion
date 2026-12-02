@@ -21,6 +21,7 @@ import {
   lock,
   put,
   resetCredentialStoreForTest,
+  unlock,
 } from "../../electron/keystore/store";
 import { isStoreReference, referenceFor, resolveReference } from "../../electron/keystore/reference";
 import { readAgents, readAgentsStored, writeAgents } from "../../electron/agents";
@@ -138,6 +139,43 @@ check("a round trip through the renderer's shape does not strip the key", () => 
   assert.ok(!("apiKeyLocked" in onDisk), "the transient flag is stripped");
   assert.ok(!("apiKeyUnavailable" in onDisk));
   assert.strictEqual(onDisk.apiKey, "", "an emptied key writes empty, as it did before");
+});
+
+check("a store this machine cannot open reads as lost, not as locked", () => {
+  // Locked means the user can get it back by unlocking. On a machine whose
+  // keychain cannot undo the wrap there is nothing to unlock with, and telling
+  // them "locked" shows an empty field with no explanation and no way forward.
+  createStore();
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
+  writeAgentsFile([{ id: "a1", name: "One", apiKey: referenceFor("agent:a1:apiKey") }]);
+
+  resetCredentialStoreForTest();
+  resetSafeStorage();
+  safeStorage.decryptString = () => {
+    throw new Error("that keychain is on the other machine");
+  };
+  initCredentialStore();
+  // What launch does: try the keychain once, silently. It is that attempt
+  // failing — not the status — that distinguishes lost from merely shut.
+  unlock();
+
+  const agent = readAgents().find((a) => a.id === "a1");
+  assert.strictEqual(agent!.apiKeyUnavailable, true, "so they are told to enter it again");
+  assert.ok(!agent!.apiKeyLocked);
+});
+
+check("a damaged agents file is neither rewritten nor written over", () => {
+  // The reader used to treat an unparseable file as empty, merge the built-in
+  // agents in and save that — turning a damaged file into a lost one, with
+  // every agent's name, provider and model gone. A torn write gets you here.
+  fs.writeFileSync(agentsPath, "[{ not json");
+  const damaged = fs.readFileSync(agentsPath, "utf8");
+
+  readAgentsStored();
+  assert.strictEqual(fs.readFileSync(agentsPath, "utf8"), damaged, "not rewritten on read");
+
+  assert.strictEqual(writeAgents([{ id: "a1", name: "One" }]), false, "and not written over");
+  assert.strictEqual(fs.readFileSync(agentsPath, "utf8"), damaged);
 });
 
 check("an ordinary key still encrypts, and an encrypted one still decrypts", () => {

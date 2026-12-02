@@ -49,6 +49,11 @@ const storePath = path.join(app.getPath("userData"), "secrets.enc.json");
 
 /** scrypt at these parameters takes ~1s and ~128 MB, which is the point. */
 const SCRYPT = { N: 131072, r: 8, p: 1 } as const;
+
+/** Exported so the backup inspector derives the same key rather than its own. */
+export const SCRYPT_N = SCRYPT.N;
+export const SCRYPT_R = SCRYPT.r;
+export const SCRYPT_P = SCRYPT.p;
 const SCRYPT_MAXMEM = 256 * 1024 * 1024;
 
 /**
@@ -61,6 +66,14 @@ let file: StoreFile | null = null;
 /** Set when the file exists but could not be read. Nothing may overwrite it. */
 let unreadable = false;
 let dek: Buffer | null = null;
+
+/**
+ * Set when a silent unlock was attempted and no wrap opened the store. It is
+ * the difference between "shut, and a passphrase would open it" and "shut, and
+ * nothing the user can type will help" — which the status alone cannot say,
+ * because a keychain can be present and still refuse this particular wrap.
+ */
+let silentUnlockFailed = false;
 
 // =============================================================================
 // Primitives
@@ -197,6 +210,7 @@ export function initCredentialStore(): StoreStatus {
   // Zeroed rather than dropped: a second init while unlocked would otherwise
   // leave the old key in memory with nothing referencing it.
   lock();
+  silentUnlockFailed = false;
   readStore();
   return status();
 }
@@ -241,6 +255,7 @@ export function unopenableReason(): UnopenableReason | null {
 export function unlock(passphrase?: string): StoreStatus {
   if (!file || unreadable) return status();
   if (dek) return "unlocked";
+  const silent = passphrase === undefined;
 
   for (const wrap of file.wraps) {
     // A wrap whose shape is wrong, or whose method a later version introduced,
@@ -256,6 +271,7 @@ export function unlock(passphrase?: string): StoreStatus {
       const candidate = openKeychainWrap(wrap);
       if (candidate) {
         dek = candidate;
+        silentUnlockFailed = false;
         return "unlocked";
       }
     } else if (wrap.method === "passphrase" && passphrase) {
@@ -264,11 +280,22 @@ export function unlock(passphrase?: string): StoreStatus {
       // there is no separate verifier to get out of step with the data.
       if (opened) {
         dek = opened;
+        silentUnlockFailed = false;
         return "unlocked";
       }
     }
   }
+  if (silent) silentUnlockFailed = true;
   return status();
+}
+
+/**
+ * True when a silent unlock has been tried and nothing opened the store. A
+ * caller deciding what to tell the user needs this: without it, a keychain
+ * that refused looks identical to a store nobody has opened yet.
+ */
+export function silentUnlockHasFailed(): boolean {
+  return silentUnlockFailed;
 }
 
 function openKeychainWrap(wrap: KeychainWrap): Buffer | null {
@@ -652,6 +679,7 @@ export function isRevealable(id: string): boolean {
 /** Test seam. */
 export function resetCredentialStoreForTest(): void {
   lock();
+  silentUnlockFailed = false;
   file = null;
   unreadable = false;
 }

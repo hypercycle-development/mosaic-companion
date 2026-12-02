@@ -10,7 +10,7 @@
  * a plaintext value — which is the trap every caller here is avoiding.
  */
 
-import { get } from "./store";
+import { get, hasPassphraseWrap, silentUnlockHasFailed, status } from "./store";
 
 const PREFIX = "sec:v1:";
 
@@ -38,5 +38,17 @@ export type Resolved =
  */
 export function resolveReference(value: string): Resolved {
   if (!isStoreReference(value)) return { ok: false, reason: "absent" };
-  return get(idFromReference(value));
+  if (status() === "unopenable") return { ok: false, reason: "absent" };
+
+  const result = get(idFromReference(value));
+  if (result.ok === true || result.reason !== "locked") return result;
+
+  // **"Locked" has to mean the user can get it back.** If the silent unlock
+  // has already failed and there is no passphrase for them to enter, nothing
+  // they can type will help — so this reports absent, which tells them to
+  // enter the key again rather than showing an empty field and no explanation.
+  // A store simply not opened yet still reports locked, so `lock()` keeps
+  // meaning what it says.
+  if (silentUnlockHasFailed() && !hasPassphraseWrap()) return { ok: false, reason: "absent" };
+  return result;
 }

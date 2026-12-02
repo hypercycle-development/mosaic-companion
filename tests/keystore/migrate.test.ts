@@ -164,6 +164,24 @@ check("a store that will not take the write leaves the key alone", () => {
   assert.strictEqual(onDisk("a1").apiKey, before, "the old key is exactly as it was");
 });
 
+check("two agents sharing an id are both left alone", () => {
+  // The id is the store key, so migrating both would point both fields at one
+  // entry and the first key would simply be gone — while the report claimed
+  // two successful moves.
+  createStore();
+  seedAgents([
+    { id: "a1", name: "One", apiKey: "sk-first" },
+    { id: "a1", name: "Also One", apiKey: "sk-second" },
+  ]);
+  const report = migrateAgentKeys();
+  assert.strictEqual(report.moved, 0);
+  assert.deepStrictEqual(report.failed, ["a1", "a1"]);
+  const all = JSON.parse(fs.readFileSync(agentsPath, "utf8")) as Record<string, unknown>[];
+  for (const agent of all.filter((a) => a.id === "a1")) {
+    assert.ok(!isStoreReference(agent.apiKey), "neither key was replaced");
+  }
+});
+
 check("a reference is never written over a key that did not move", () => {
   // The whole-file write happens once, so a partial failure must not leave a
   // reference beside a key that stayed put.

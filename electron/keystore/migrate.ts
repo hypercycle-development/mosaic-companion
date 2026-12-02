@@ -55,12 +55,27 @@ export function migrateAgentKeys(): MigrationReport {
     return report;
   }
 
+  // Two agents can share an id: the core add handler does not check, and a
+  // numeric 1 and a string "1" are different agents to it but one id here.
+  // Migrating both would point both fields at the same entry and the second
+  // key would simply be gone, while the report claimed two moves.
+  const seen = new Map<string, number>();
+  for (const agent of agents) {
+    const key = String(agent.id);
+    seen.set(key, (seen.get(key) ?? 0) + 1);
+  }
+
   let changed = false;
   const updated = agents.map((agent) => {
     const stored = agent.apiKey;
     if (typeof stored !== "string" || stored === "") return agent;
     if (isStoreReference(stored)) {
       report.alreadyDone += 1;
+      return agent;
+    }
+
+    if ((seen.get(String(agent.id)) ?? 0) > 1) {
+      report.failed.push(String(agent.id));
       return agent;
     }
 

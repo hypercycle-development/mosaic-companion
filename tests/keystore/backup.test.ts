@@ -146,7 +146,9 @@ check("rubbish, and a backup with no passphrase wrap, are both refused clearly",
   createStore();
   assert.strictEqual(inspectPortable("not json", "whatever").ok, false);
   assert.strictEqual(inspectPortable(JSON.stringify({ wraps: [], entries: {} }), "whatever").ok, false);
-  const onlyKeychain = JSON.stringify({ wraps: [{ method: "os-keychain" }], entries: {} });
+  // schemaVersion included, or the version check answers first and this stops
+  // testing the thing it is named for.
+  const onlyKeychain = JSON.stringify({ schemaVersion: 1, wraps: [{ method: "os-keychain" }], entries: {} });
   const summary = inspectPortable(onlyKeychain, "whatever");
   assert.strictEqual(summary.ok, false);
   assert.ok(summary.reason!.includes("passphrase"));
@@ -165,6 +167,33 @@ check("a backup opens after the machine that made it is gone", () => {
     throw new Error("that keychain is on the old machine");
   };
   assert.strictEqual(inspectPortable(contents, "a good long passphrase").ok, true);
+});
+
+check("a backup from a different version is refused rather than half-read", () => {
+  createStore();
+  put("wallet:evm", "wallet-key", "seed", { revealable: true });
+  setBackupPassphrase("a good long passphrase");
+  const contents = JSON.parse((exportPortable() as { contents: string }).contents);
+  contents.schemaVersion = 2;
+  const summary = inspectPortable(JSON.stringify(contents), "a good long passphrase");
+  assert.strictEqual(summary.ok, false);
+  assert.ok(summary.reason!.includes("different version"));
+});
+
+check("an entry that would not restore is named, not listed as good", () => {
+  // Finding out at restore time is finding out too late, so every entry is
+  // opened here rather than counted.
+  createStore();
+  put("wallet:evm", "wallet-key", "seed", { revealable: true });
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
+  setBackupPassphrase("a good long passphrase");
+  const contents = JSON.parse((exportPortable() as { contents: string }).contents);
+  contents.entries["agent:a1:apiKey"].tag = Buffer.alloc(16).toString("base64");
+
+  const summary = inspectPortable(JSON.stringify(contents), "a good long passphrase");
+  assert.strictEqual(summary.ok, true, "the backup still opens");
+  assert.deepStrictEqual(summary.ids, ["wallet:evm"], "but only what would really come back");
+  assert.deepStrictEqual(summary.unreadable, ["agent:a1:apiKey"]);
 });
 
 check("what a backup would contain can be listed before making one", () => {

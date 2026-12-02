@@ -16,6 +16,9 @@ import crypto from "crypto";
 import { getErrorMessage } from "../utils";
 import { recordUse } from "../grants/usage-log";
 import {
+  SCRYPT_N,
+  SCRYPT_P,
+  SCRYPT_R,
   addPassphraseWrap,
   get,
   hasPassphraseWrap,
@@ -112,8 +115,10 @@ export function exportPortable(): ExportResult {
 
 export interface PortableSummary {
   ok: boolean;
-  /** Which entries it holds. Ids, never values. */
+  /** Entries that actually open with this passphrase. Ids, never values. */
   ids?: string[];
+  /** Entries that are there and do not open. A restore would not recover them. */
+  unreadable?: string[];
   exportedAt?: string;
   reason?: string;
 }
@@ -127,46 +132,105 @@ export interface PortableSummary {
  * have.
  */
 export function inspectPortable(contents: string, passphrase: string): PortableSummary {
-  let parsed: { wraps?: unknown; entries?: unknown; exportedAt?: unknown };
+  let parsed: Record<string, unknown>;
   try {
-    parsed = JSON.parse(contents);
+    parsed = JSON.parse(contents) as Record<string, unknown>;
   } catch (error) {
     return { ok: false, reason: `That file is not a backup: ${getErrorMessage(error)}` };
   }
+
+  // The same shape rules the store itself applies on load. They were written
+  // out separately here once and diverged in five places, which meant this
+  // could report a backup good that the store would then refuse.
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, reason: "That file is not a backup" };
+  }
+  if (parsed.schemaVersion !== 1) {
+    return { ok: false, reason: "That backup was written by a different version of Mosaic" };
+  }
+  const entries = parsed.entries;
+  if (typeof entries !== "object" || entries === null || Array.isArray(entries)) {
+    return { ok: false, reason: "That backup has no entries" };
+  }
+
   const wraps = Array.isArray(parsed.wraps) ? parsed.wraps : [];
-  const wrap = wraps.find((w) => (w as { method?: string }).method === "passphrase") as
-    | { salt: string; iv: string; tag: string; wrapped: string; N: number; r: number; p: number }
+  const wrap = wraps.find((w) => (w as { method?: string })?.method === "passphrase") as
+    | { salt: string; iv: string; tag: string; wrapped: string; N?: number; r?: number; p?: number }
     | undefined;
   if (!wrap) return { ok: false, reason: "That backup has no passphrase, so it cannot be opened here" };
+  if (typeof wrap.salt !== "string" || typeof wrap.iv !== "string" || typeof wrap.tag !== "string") {
+    return { ok: false, reason: "That backup's passphrase record is damaged" };
+  }
 
+  let dataKey: Buffer;
   try {
     const kek = crypto.scryptSync(passphrase, Buffer.from(wrap.salt, "base64"), 32, {
-      N: wrap.N,
-      r: wrap.r,
-      p: wrap.p,
+      // Defaulting to Node's own parameters rather than the store's would
+      // derive a different key and read as a wrong passphrase.
+      N: typeof wrap.N === "number" ? wrap.N : SCRYPT_N,
+      r: typeof wrap.r === "number" ? wrap.r : SCRYPT_R,
+      p: typeof wrap.p === "number" ? wrap.p : SCRYPT_P,
       maxmem: 256 * 1024 * 1024,
     });
-    const decipher = crypto.createDecipheriv("aes-256-gcm", kek, Buffer.from(wrap.iv, "base64"));
+    const decipher = crypto.createDecipheriv("aes-256-gcm", kek, Buffer.from(wrap.iv, "base64"), {
+      authTagLength: 16,
+    });
     decipher.setAAD(Buffer.from("secrets.v1|dek", "utf8"));
     decipher.setAuthTag(Buffer.from(wrap.tag, "base64"));
-    const dataKey = Buffer.concat([
-      decipher.update(Buffer.from(wrap.wrapped, "base64")),
-      decipher.final(),
-    ]);
+    dataKey = Buffer.concat([decipher.update(Buffer.from(wrap.wrapped, "base64")), decipher.final()]);
     kek.fill(0);
-    dataKey.fill(0);
   } catch {
     // The tag failing is a wrong passphrase. There is no other verifier, which
     // is why there is nothing here that can be wrong about a right one.
     return { ok: false, reason: "That passphrase does not open this backup" };
   }
+  if (dataKey.length !== 32) {
+    dataKey.fill(0);
+    return { ok: false, reason: "That backup's data key is damaged" };
+  }
 
-  const entries = typeof parsed.entries === "object" && parsed.entries !== null ? parsed.entries : {};
+  // Each entry is opened, not just counted. An id listed by this function is a
+  // secret a restore would actually recover; one that will not open is named
+  // separately, because finding that out at restore time is finding out too
+  // late.
+  const ids: string[] = [];
+  const unreadable: string[] = [];
+  for (const [id, entry] of Object.entries(entries as Record<string, StoredEntryShape>)) {
+    (opensWith(dataKey, id, entry) ? ids : unreadable).push(id);
+  }
+  dataKey.fill(0);
+
   return {
     ok: true,
-    ids: Object.keys(entries as Record<string, unknown>),
+    ids,
+    ...(unreadable.length > 0 ? { unreadable } : {}),
     exportedAt: typeof parsed.exportedAt === "string" ? parsed.exportedAt : undefined,
   };
+}
+
+interface StoredEntryShape {
+  kind?: string;
+  iv?: string;
+  tag?: string;
+  ct?: string;
+}
+
+function opensWith(dataKey: Buffer, id: string, entry: StoredEntryShape): boolean {
+  if (!entry || typeof entry.iv !== "string" || typeof entry.tag !== "string" || typeof entry.ct !== "string") {
+    return false;
+  }
+  try {
+    const decipher = crypto.createDecipheriv("aes-256-gcm", dataKey, Buffer.from(entry.iv, "base64"), {
+      authTagLength: 16,
+    });
+    decipher.setAAD(Buffer.from(`secrets.v1|${id}|${entry.kind}`, "utf8"));
+    decipher.setAuthTag(Buffer.from(entry.tag, "base64"));
+    const plain = Buffer.concat([decipher.update(Buffer.from(entry.ct, "base64")), decipher.final()]);
+    plain.fill(0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
