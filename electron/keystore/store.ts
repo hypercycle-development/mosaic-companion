@@ -657,6 +657,15 @@ export function listEntryIds(): string[] {
   return file ? Object.keys(file.entries) : [];
 }
 
+/**
+ * What kind of thing an entry holds, for a caller that has to describe it
+ * before showing it. Not a value and not a secret — the ids are well-known
+ * already, and their shape says as much as this does.
+ */
+export function entryKind(id: string): SecretKind | null {
+  return file?.entries[id]?.kind ?? null;
+}
+
 /** True when this store can be opened somewhere other than this machine. */
 export function hasPassphraseWrap(): boolean {
   return file ? file.wraps.some((wrap) => wrap.method === "passphrase") : false;

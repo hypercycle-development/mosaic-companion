@@ -25,7 +25,9 @@ import {
   reveal,
   setBackupPassphrase,
 } from "./backup";
+import type { SecretKind } from "./types";
 import {
+  entryKind,
   hasPassphraseWrap,
   isExposed,
   listEntryIds,
@@ -71,6 +73,29 @@ export function keystoreState(): KeystoreState {
     entries: listEntryIds(),
     ...(current === "unopenable" ? { unopenable: unopenableReason() } : {}),
   };
+}
+
+/**
+ * What the confirmation says, for the kind of thing being revealed. A wallet
+ * key is the one the user may be seeing for the first and only time, so it is
+ * the one told to write it down.
+ */
+function wordsFor(kind: SecretKind | null): { message: string; detail: string } {
+  const seen =
+    "Anyone who can see your screen, or any software recording it, will see it. Close this as " +
+    "soon as you have what you need.";
+  if (kind === "wallet-key") {
+    return {
+      message: "Show your wallet key on screen?",
+      detail:
+        "Anyone who can see your screen, or any software recording it, will see the key. " +
+        "Write it down somewhere safe and close this as soon as you have.",
+    };
+  }
+  if (kind === "mcp-secret") {
+    return { message: "Show this server's secret on screen?", detail: seen };
+  }
+  return { message: "Show this API key on screen?", detail: seen };
 }
 
 export function registerKeystoreIpc(getMainWindow: () => BrowserWindow | null): void {
@@ -202,10 +227,11 @@ export function registerKeystoreIpc(getMainWindow: () => BrowserWindow | null): 
       defaultId: 1,
       cancelId: 1,
       title: "Show this key?",
-      message: "Show your wallet key on screen?",
-      detail:
-        "Anyone who can see your screen, or any software recording it, will see the key. " +
-        "Write it down somewhere safe and close this as soon as you have.",
+      // Said of the thing actually being shown. This dialog was written when a
+      // wallet key was the only revealable kind and said so for every one of
+      // them; the first live run of the keys list raised "Show your wallet key
+      // on screen?" over an agent's API key.
+      ...wordsFor(entryKind(id)),
     });
     if (answer.response !== 0) return { ok: false, cancelled: true };
 
