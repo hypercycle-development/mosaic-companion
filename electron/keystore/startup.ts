@@ -76,6 +76,45 @@ function hasSecretsToMove(): boolean {
  * initialised earlier concludes this machine has no keychain and demands a
  * passphrase it did not need.
  */
+/**
+ * Is there something to protect that this machine cannot protect on its own?
+ *
+ * The case is Linux with no working secret service: `startKeystore` will not
+ * create a store, because creating one would mean demanding a passphrase at
+ * launch before the user has been told why — and so, without this, NOTHING
+ * EVER ASKS and the secrets stay in config files in the clear for ever. The
+ * renderer uses it to say so, and `createProtectedStore` is the way out.
+ */
+export function needsPassphraseToStart(): boolean {
+  // `status()`, NEVER `initCredentialStore()`: init LOCKS the store on its way
+  // past, by design, so asking this question through it would lock an unlocked
+  // store every time the renderer asked for its state. Caught by the keystore
+  // tests the moment it was written.
+  return status() === "absent" && !keychainAvailable() && hasSecretsToMove();
+}
+
+/**
+ * Create the store behind a passphrase and move what is waiting into it.
+ *
+ * The same two steps `startKeystore` runs on a machine with a keychain, in the
+ * order it runs them: without the migration the store exists and the secrets
+ * are still sitting in their old files.
+ */
+export function createProtectedStore(passphrase: string): StartupReport {
+  if (typeof passphrase !== "string" || passphrase.length < 8) {
+    return { status: status(), exposed: false, created: false, note: "A passphrase needs at least 8 characters" };
+  }
+  // Same reason as above: ask, do not re-init.
+  if (status() !== "absent") {
+    return { status: status(), exposed: isExposed(), created: false, note: "a store already exists" };
+  }
+  const created = createStore(passphrase);
+  if (created.ok !== true) {
+    return { status: status(), exposed: false, created: false, note: created.reason };
+  }
+  return { status: status(), exposed: isExposed(), created: true, migrated: migrateSecrets() };
+}
+
 export function startKeystore(): StartupReport {
   let current = initCredentialStore();
 

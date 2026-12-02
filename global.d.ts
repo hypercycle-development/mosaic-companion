@@ -2,6 +2,7 @@ import type { AIAgentConfig, ChatSession } from './types/ai';
 import type { ChatSettings, Room, StoredMessage, Member } from './types/chat';
 import type { ToolManifest, InstalledTool, ChronicleSource, ChronicleEntryType, ChronicleEntry, ChronicleQuery } from './electron/integrations/sandbox/types';
 import type { GrantRow, PickResult } from './electron/grants/surface';
+import type { KeystoreState } from './electron/keystore/ipc';
 import type { Holder } from './electron/grants/types';
 
 declare global {
@@ -350,6 +351,31 @@ declare global {
           error?: string;
         }>;
         deleteEntry: (boxId: string, entryId: string) => Promise<{ success: boolean; error?: string }>;
+      };
+
+      /**
+       * The key store. Same guard as `grants`: the main window's main frame and
+       * nothing else, so a refusal here is not an error to retry.
+       */
+      keystore: {
+        state: () => Promise<{ ok: boolean; state?: KeystoreState; reason?: string }>;
+        /** Creates the store behind a passphrase and migrates what was waiting. */
+        create: (passphrase: string) => Promise<{ ok: boolean; state?: KeystoreState; reason?: string }>;
+        /**
+         * No argument attempts the keychain silently; a string is the user's
+         * passphrase. `ok: false` with a state means it did not open — there is
+         * no separate verifier, the wrap's own tag is the check.
+         */
+        unlock: (passphrase?: string) => Promise<{ ok: boolean; state?: KeystoreState; reason?: string }>;
+        lock: () => Promise<{ ok: boolean; state?: KeystoreState }>;
+        setPassphrase: (passphrase: string) => Promise<{ ok: boolean; state?: KeystoreState; reason?: string }>;
+        rewrap: (passphrase: string) => Promise<{ ok: boolean; state?: KeystoreState; reason?: string }>;
+        backupReadiness: () => Promise<{ ok: boolean; readiness?: unknown; reason?: string }>;
+        /** The file is written main-side to a path the user chooses. */
+        exportBackup: () => Promise<{ ok: boolean; path?: string; reason?: string }>;
+        inspectBackup: (passphrase: string) => Promise<{ ok: boolean; reason?: string; entries?: unknown }>;
+        /** Refused unless the entry is marked revealable. */
+        reveal: (id: string) => Promise<{ ok: boolean; value?: string; reason?: string }>;
       };
 
       /**

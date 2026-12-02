@@ -95,6 +95,32 @@ contextBridge.exposeInMainWorld("electronAPI", {
     deleteAll: (agentId: string) =>
       ipcRenderer.invoke("ai-agents-history:delete-all", agentId),
   },
+  // The key store. Every channel is refused unless it comes from the main
+  // window's main frame, so none of this is reachable from an add-on.
+  //
+  // `unlock()` opens the data key and holds it; a value is decrypted only when
+  // something needs one, and once per session rather than once per secret. On
+  // a machine whose keychain holds the wrap it opens SILENTLY at launch and the
+  // renderer never has to ask — which is why the prompt below exists only for
+  // the machines where it does.
+  keystore: {
+    state: () => ipcRenderer.invoke("secrets:state"),
+    /** For a machine that cannot protect a store on its own: make one. */
+    create: (passphrase: string) => ipcRenderer.invoke("secrets:create", passphrase),
+    /** No argument is the silent keychain attempt; a string is the user's. */
+    unlock: (passphrase?: string) => ipcRenderer.invoke("secrets:unlock", passphrase),
+    lock: () => ipcRenderer.invoke("secrets:lock"),
+    setPassphrase: (passphrase: string) =>
+      ipcRenderer.invoke("secrets:set-passphrase", passphrase),
+    /** The way out of a store wrapped by something that is not protection. */
+    rewrap: (passphrase: string) => ipcRenderer.invoke("secrets:rewrap", passphrase),
+    backupReadiness: () => ipcRenderer.invoke("secrets:backup-readiness"),
+    /** Written main-side to a file the user chooses. The bytes never come here. */
+    exportBackup: () => ipcRenderer.invoke("secrets:export"),
+    inspectBackup: (passphrase: string) =>
+      ipcRenderer.invoke("secrets:inspect-backup", passphrase),
+    reveal: (id: string) => ipcRenderer.invoke("secrets:reveal", id),
+  },
   mcpAPI,
   osAPI,
   gmail: gmailAPI,

@@ -24,6 +24,7 @@ import {
   resetDialog,
   invokeIpcWithEvent,
   makeWindowStub,
+  safeStorage,
   setSaveDialogResult,
   setMessageBoxResponse,
   type BrowserWindowStub,
@@ -229,6 +230,51 @@ check("a locked store reveals nothing even with the dialog agreed", async () => 
     ok: boolean;
   };
   assert.strictEqual(result.ok, false);
+});
+
+check("asking for the state does not lock the store", async () => {
+  // It did, for about ten minutes: `needsPassphrase` was computed through
+  // `initCredentialStore()`, which locks on its way past by design, so every
+  // state read from the renderer would have shut the store it was reporting on.
+  createStore();
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
+
+  for (let i = 0; i < 3; i += 1) {
+    const result = (await invokeIpcWithEvent("secrets:state", fromMainFrame())) as {
+      state: { status: string };
+    };
+    assert.strictEqual(result.state.status, "unlocked", `locked itself on read ${i + 1}`);
+  }
+});
+
+check("a machine that can protect a store is not told it needs a passphrase", async () => {
+  createStore();
+  const result = (await invokeIpcWithEvent("secrets:state", fromMainFrame())) as {
+    state: { needsPassphrase: boolean };
+  };
+  assert.strictEqual(result.state.needsPassphrase, false);
+});
+
+check("creating a store refuses a passphrase too short to be one", async () => {
+  safeStorage.getSelectedStorageBackend = () => "basic_text";
+  const result = (await invokeIpcWithEvent("secrets:create", fromMainFrame(), "short")) as {
+    ok: boolean;
+    reason?: string;
+  };
+  assert.strictEqual(result.ok, false);
+  assert.ok(result.reason!.includes("8 characters"));
+});
+
+check("creating a store does not overwrite one that is already there", async () => {
+  createStore();
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
+  const result = (await invokeIpcWithEvent(
+    "secrets:create",
+    fromMainFrame(),
+    "a good long passphrase",
+  )) as { ok: boolean; reason?: string };
+  assert.strictEqual(result.ok, false, "a second store would strand the first one's entries");
+  assert.ok(result.reason!.includes("already exists"));
 });
 
 (async () => {

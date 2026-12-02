@@ -35,6 +35,7 @@ import {
   unlock,
   unopenableReason,
 } from "./store";
+import { createProtectedStore, needsPassphraseToStart } from "./startup";
 
 function isMainFrameOfMainWindow(event: IpcMainInvokeEvent, mainWindow: BrowserWindow | null): boolean {
   if (!mainWindow || mainWindow.isDestroyed()) return false;
@@ -46,6 +47,12 @@ export interface KeystoreState {
   status: ReturnType<typeof status>;
   /** The data key is protected by something that is not protection. */
   exposed: boolean;
+  /**
+   * True when there are secrets waiting and this machine cannot protect them
+   * without being given a passphrase. `status` alone cannot say this: it reads
+   * "absent", which is also what a machine with nothing to store reads.
+   */
+  needsPassphrase: boolean;
   /** A backup is possible, or would be once a passphrase is set. */
   hasPassphrase: boolean;
   /** Ids only — what a backup would contain, and what is locked away. */
@@ -59,6 +66,7 @@ export function keystoreState(): KeystoreState {
   return {
     status: current,
     exposed: isExposed(),
+    needsPassphrase: needsPassphraseToStart(),
     hasPassphrase: hasPassphraseWrap(),
     entries: listEntryIds(),
     ...(current === "unopenable" ? { unopenable: unopenableReason() } : {}),
@@ -83,6 +91,20 @@ export function registerKeystoreIpc(getMainWindow: () => BrowserWindow | null): 
     }
     const result = unlock(passphrase as string | undefined);
     return { ok: result === "unlocked", state: keystoreState() };
+  });
+
+  /**
+   * The way in on a machine that cannot protect a store by itself. Creates it
+   * behind the passphrase and moves what was waiting, which is the pair of
+   * steps a machine with a keychain gets at launch without being asked.
+   */
+  ipcMain.handle("secrets:create", (event, passphrase: unknown) => {
+    if (!guard(event)) return refuse;
+    if (typeof passphrase !== "string") return { ok: false, reason: "A passphrase must be text" };
+    const report = createProtectedStore(passphrase);
+    return report.created === true
+      ? { ok: true, state: keystoreState(), moved: report.migrated }
+      : { ok: false, reason: report.note, state: keystoreState() };
   });
 
   ipcMain.handle("secrets:lock", (event) => {
