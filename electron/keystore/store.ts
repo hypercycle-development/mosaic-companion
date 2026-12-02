@@ -15,6 +15,12 @@
  * A write that cannot be encrypted is refused. There is no plaintext fallback
  * anywhere in this file, which is the one behaviour that distinguishes it from
  * what it replaces.
+ *
+ * What the zeroing is and is not: `lock()` clears the data key Buffer this
+ * module holds. It does NOT clear every copy. `safeStorage` is a string API,
+ * so a keychain unwrap puts the key into an immutable JS string that cannot be
+ * zeroed, and a value handed to a caller is a string for the same reason. Say
+ * that, rather than implying hygiene the platform does not allow.
  */
 
 import { app, safeStorage } from "electron";
@@ -25,6 +31,8 @@ import { getErrorMessage } from "../utils";
 import { writeFileAtomic } from "../utils/atomicWrite";
 import type {
   EntryStatus,
+  KeychainWrap,
+  PassphraseWrap,
   GetResult,
   PutResult,
   SecretKind,
@@ -62,9 +70,13 @@ function aad(id: string, kind: SecretKind): Buffer {
   return Buffer.from(`secrets.v1|${id}|${kind}`, "utf8");
 }
 
+/** 16 is the only tag length written. Pinned on both sides so a shortened one
+ * in an edited file is rejected rather than verified against a weaker bound. */
+const TAG_BYTES = 16;
+
 function seal(key: Buffer, plaintext: Buffer, associated: Buffer) {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv, { authTagLength: TAG_BYTES });
   cipher.setAAD(associated);
   const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   return { iv: iv.toString("base64"), ct: ct.toString("base64"), tag: cipher.getAuthTag().toString("base64") };
@@ -73,7 +85,9 @@ function seal(key: Buffer, plaintext: Buffer, associated: Buffer) {
 /** Null rather than throwing: a tag failure is a normal, expected outcome. */
 function open(key: Buffer, parts: { iv: string; ct: string; tag: string }, associated: Buffer): Buffer | null {
   try {
-    const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(parts.iv, "base64"));
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(parts.iv, "base64"), {
+      authTagLength: TAG_BYTES,
+    });
     decipher.setAAD(associated);
     decipher.setAuthTag(Buffer.from(parts.tag, "base64"));
     return Buffer.concat([decipher.update(Buffer.from(parts.ct, "base64")), decipher.final()]);
@@ -82,8 +96,17 @@ function open(key: Buffer, parts: { iv: string; ct: string; tag: string }, assoc
   }
 }
 
-function deriveKek(passphrase: string, salt: Buffer): Buffer {
-  return crypto.scryptSync(passphrase, salt, 32, { ...SCRYPT, maxmem: SCRYPT_MAXMEM });
+/**
+ * Derived with the parameters the wrap itself records, not today's constants —
+ * otherwise raising the cost later would make every existing passphrase wrap
+ * fail as though the passphrase were wrong.
+ */
+function deriveKek(
+  passphrase: string,
+  salt: Buffer,
+  params: { N: number; r: number; p: number } = SCRYPT,
+): Buffer {
+  return crypto.scryptSync(passphrase, salt, 32, { ...params, maxmem: SCRYPT_MAXMEM });
 }
 
 /**
@@ -135,7 +158,12 @@ function readStore(): void {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!isPlainObject(parsed) || !Array.isArray(parsed.wraps) || !isPlainObject(parsed.entries)) {
-      throw new Error("not a credential store");
+      throw new Error("not a key store");
+    }
+    // A file from a later version may carry fields this build drops on save.
+    // Refusing keeps it intact rather than rewriting it lossily.
+    if (parsed.schemaVersion !== 1) {
+      throw new Error(`schema version ${JSON.stringify(parsed.schemaVersion)} is not 1`);
     }
     file = {
       schemaVersion: 1,
@@ -166,8 +194,10 @@ function save(): PutResult {
 
 /** Call once at startup, after the app is ready. */
 export function initCredentialStore(): StoreStatus {
+  // Zeroed rather than dropped: a second init while unlocked would otherwise
+  // leave the old key in memory with nothing referencing it.
+  lock();
   readStore();
-  dek = null;
   return status();
 }
 
@@ -213,27 +243,26 @@ export function unlock(passphrase?: string): StoreStatus {
   if (dek) return "unlocked";
 
   for (const wrap of file.wraps) {
+    // A wrap whose shape is wrong, or whose method a later version introduced,
+    // is skipped rather than thrown on: a wrap further down the list may open
+    // the store, and a file from a newer build must not make it unopenable.
+    if (!isPlainObject(wrap)) continue;
+
     if (wrap.method === "os-keychain") {
       // A wrap written under a weak backend is not trusted to open the store
-      // even if it would succeed: see `isExposed`.
+      // in the ordinary path: see `isExposed` and `rewrapExposed`.
+      if (typeof wrap.wrapped !== "string") continue;
       if (WEAK_BACKENDS.has(wrap.backend) || !keychainUsable()) continue;
-      try {
-        const base64 = safeStorage.decryptString(Buffer.from(wrap.wrapped, "base64"));
-        const candidate = Buffer.from(base64, "base64");
-        if (candidate.length === 32) {
-          dek = candidate;
-          return "unlocked";
-        }
-      } catch {
-        // Another wrap may still open it.
+      const candidate = openKeychainWrap(wrap);
+      if (candidate) {
+        dek = candidate;
+        return "unlocked";
       }
-    } else if (passphrase) {
-      const kek = deriveKek(passphrase, Buffer.from(wrap.salt, "base64"));
-      const opened = open(kek, { iv: wrap.iv, ct: wrap.wrapped, tag: wrap.tag }, Buffer.from("secrets.v1|dek", "utf8"));
-      kek.fill(0);
+    } else if (wrap.method === "passphrase" && passphrase) {
+      const opened = openPassphraseWrap(wrap, passphrase);
       // The tag is the correctness check: a wrong passphrase fails here, so
       // there is no separate verifier to get out of step with the data.
-      if (opened && opened.length === 32) {
+      if (opened) {
         dek = opened;
         return "unlocked";
       }
@@ -242,7 +271,41 @@ export function unlock(passphrase?: string): StoreStatus {
   return status();
 }
 
-/** Zero the data key. JS strings already handed out cannot be zeroed. */
+function openKeychainWrap(wrap: KeychainWrap): Buffer | null {
+  try {
+    const candidate = Buffer.from(safeStorage.decryptString(Buffer.from(wrap.wrapped, "base64")), "base64");
+    return candidate.length === 32 ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
+function openPassphraseWrap(wrap: PassphraseWrap, passphrase: string): Buffer | null {
+  if (typeof wrap.salt !== "string" || typeof wrap.iv !== "string" || typeof wrap.tag !== "string") {
+    return null;
+  }
+  if (typeof wrap.wrapped !== "string") return null;
+  const params = {
+    N: typeof wrap.N === "number" ? wrap.N : SCRYPT.N,
+    r: typeof wrap.r === "number" ? wrap.r : SCRYPT.r,
+    p: typeof wrap.p === "number" ? wrap.p : SCRYPT.p,
+  };
+  let kek: Buffer;
+  try {
+    kek = deriveKek(passphrase, Buffer.from(wrap.salt, "base64"), params);
+  } catch {
+    return null;
+  }
+  const opened = open(kek, { iv: wrap.iv, ct: wrap.wrapped, tag: wrap.tag }, Buffer.from("secrets.v1|dek", "utf8"));
+  kek.fill(0);
+  return opened && opened.length === 32 ? opened : null;
+}
+
+/**
+ * Zero this module's copy of the data key. Copies that reached a JS string —
+ * the keychain unwrap, and every value handed to a caller — cannot be zeroed
+ * and are left to the garbage collector.
+ */
 export function lock(): void {
   if (dek) dek.fill(0);
   dek = null;
@@ -256,8 +319,9 @@ export function lock(): void {
  */
 export function isExposed(): boolean {
   if (!file) return false;
-  const hasStrong = file.wraps.some((w) => w.method === "passphrase" || !WEAK_BACKENDS.has(w.backend));
-  return !hasStrong && file.wraps.length > 0;
+  // ANY weak wrap, not "no strong wrap": a file carrying both still has the
+  // data key sitting in it under a fixed, public key.
+  return file.wraps.some((w) => w.method === "os-keychain" && WEAK_BACKENDS.has(w.backend));
 }
 
 // =============================================================================
@@ -303,6 +367,12 @@ function wrapWithPassphrase(key: Buffer, passphrase: string): Wrap {
 export function createStore(passphrase?: string): PutResult {
   if (file) return { ok: false, reason: "A store already exists" };
   if (unreadable) return { ok: false, reason: "The existing store could not be read" };
+  // The in-memory view can be older than the disk — a backup restored while
+  // the app was running, or a create before the first load. The write renames
+  // over whatever is there, so the disk is what has to be checked.
+  if (fs.existsSync(storePath)) {
+    return { ok: false, reason: "A store is already on disk; load it before creating one" };
+  }
 
   const key = crypto.randomBytes(32);
   const wraps: Wrap[] = [];
@@ -329,22 +399,76 @@ export function createStore(passphrase?: string): PutResult {
   return { ok: true };
 }
 
+/**
+ * The way out of a store wrapped by something that is not protection.
+ *
+ * This is the only place a weak wrap is deliberately opened, and it opens one
+ * for the sole purpose of immediately replacing it. Without it the decided
+ * behaviour — tell the user, offer a passphrase — has no path to completion:
+ * the ordinary unlock refuses a weak wrap, so the store reports unopenable,
+ * and everything that could add a passphrase needs it open first.
+ */
+export function rewrapExposed(passphrase: string): PutResult {
+  if (!file) return { ok: false, reason: "There is no store" };
+  if (unreadable) return { ok: false, reason: "The existing store could not be read" };
+  if (!isExposed()) return { ok: false, reason: "This store is not under a weak wrap" };
+  if (typeof passphrase !== "string" || passphrase.length < 8) {
+    return { ok: false, reason: "A passphrase of at least 8 characters is needed" };
+  }
+
+  const weak = file.wraps.find(
+    (wrap): wrap is KeychainWrap => wrap.method === "os-keychain" && WEAK_BACKENDS.has(wrap.backend),
+  );
+  if (!weak) return { ok: false, reason: "No weak wrap to replace" };
+
+  const opened = openKeychainWrap(weak);
+  if (!opened) return { ok: false, reason: "That wrap could not be opened on this computer" };
+
+  dek = opened;
+  const rotated = rotateDataKey(passphrase);
+  // On failure the store is no better off than before, and leaving it unlocked
+  // on a key we have just called exposed is not an improvement.
+  if (!rotated.ok) lock();
+  return rotated;
+}
+
 /** The export path, and the way back in on a new machine. */
 export function addPassphraseWrap(passphrase: string): PutResult {
   if (!file || !dek) return { ok: false, reason: "The store is not unlocked" };
   if (!passphrase) return { ok: false, reason: "A passphrase is required" };
-  file.wraps = file.wraps.filter((w) => w.method !== "passphrase");
-  file.wraps.push(wrapWithPassphrase(dek, passphrase));
-  return save();
+  const previous = file.wraps;
+  file.wraps = [...file.wraps.filter((w) => w.method !== "passphrase"), wrapWithPassphrase(dek, passphrase)];
+  const saved = save();
+  // Reverted on failure, as every other mutation here is: otherwise the user
+  // is told the old passphrase still stands while the next successful save
+  // silently installs the new one.
+  if (!saved.ok) file.wraps = previous;
+  return saved;
 }
 
 /** Refuses the last wrap: a store nothing can open is not a state to create. */
 export function removeWrap(method: Wrap["method"]): PutResult {
   if (!file || !dek) return { ok: false, reason: "The store is not unlocked" };
   const remaining = file.wraps.filter((w) => w.method !== method);
-  if (remaining.length === 0) return { ok: false, reason: "That is the only way into this store" };
+  // Counting what is left is not the question, and neither is asking whether
+  // this machine has a keychain: the remaining wrap may be one THIS keychain
+  // cannot undo. So a keychain wrap is tried, which is the only thing that
+  // actually answers it. A passphrase wrap is taken on trust, because testing
+  // it would mean asking for the passphrase — stated rather than hidden.
+  const stillOpenable = remaining.some((wrap) => {
+    if (wrap.method === "passphrase") return true;
+    if (WEAK_BACKENDS.has(wrap.backend) || !keychainUsable()) return false;
+    const opened = openKeychainWrap(wrap);
+    if (!opened) return false;
+    opened.fill(0);
+    return true;
+  });
+  if (!stillOpenable) return { ok: false, reason: "That is the only way into this store on this computer" };
+  const previous = file.wraps;
   file.wraps = remaining;
-  return save();
+  const saved = save();
+  if (!saved.ok) file.wraps = previous;
+  return saved;
 }
 
 /**
@@ -353,6 +477,26 @@ export function removeWrap(method: Wrap["method"]): PutResult {
  */
 export function rotateDataKey(passphrase?: string): PutResult {
   if (!file || !dek) return { ok: false, reason: "The store is not unlocked" };
+
+  // Wraps are rebuilt from the new key, and a passphrase wrap can only be
+  // rebuilt from the passphrase. Rotating without it would report success and
+  // quietly remove the export path and the way in on another machine.
+  if (hasPassphraseWrap() && !passphrase) {
+    return { ok: false, reason: "This store has a passphrase; rotating needs it, or the backup is lost" };
+  }
+
+  // A corrupt entry is one whose tag failed — often because its id or kind was
+  // edited, which is reversible under the key it was sealed with. Rotating
+  // discards that key, so what is recoverable now would stop being so.
+  const corrupt = Object.entries(file.entries)
+    .filter(([id, entry]) => !open(dek!, entry, aad(id, entry.kind)))
+    .map(([id]) => id);
+  if (corrupt.length > 0) {
+    return {
+      ok: false,
+      reason: `These entries cannot be read and would become unrecoverable: ${corrupt.join(", ")}. Remove them first.`,
+    };
+  }
 
   const fresh = crypto.randomBytes(32);
   const entries: Record<string, StoredEntry> = {};
@@ -464,6 +608,9 @@ export function putIfAbsent(id: string, kind: SecretKind, value: string, options
 export function remove(id: string): PutResult {
   if (!file) return { ok: false, reason: "There is no store" };
   if (unreadable) return { ok: false, reason: "The existing store could not be read" };
+  // A store this process cannot open is read-only. Deleting an entry out of
+  // one would be a durable loss of something nothing here could even read.
+  if (!dek) return { ok: false, reason: "locked" };
   if (!file.entries[id]) return { ok: false, reason: "That entry is not there" };
   const previous = file.entries[id];
   delete file.entries[id];

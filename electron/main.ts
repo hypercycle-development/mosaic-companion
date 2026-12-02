@@ -73,6 +73,7 @@ import { closeTurn, closeTurnsForSender, openTurn } from "./turns";
 import { loadGrants } from "./grants";
 import { forgetPicksForSender, registerGrantsIpc } from "./grants/surface";
 import { startKeystore } from "./keystore/startup";
+import { lock as lockKeystore } from "./keystore/store";
 import { ADDON_SCHEME_PRIVILEGE, registerAddonProtocolHandler } from "./addons/protocol";
 import { registerAddonApi } from "./addons/api/index";
 import { broadcastThemeToAddons } from "./addons/theme";
@@ -352,6 +353,10 @@ function recreateWindow(): void {
 // App Lifecycle
 // =============================================================================
 app.on("before-quit", () => {
+  // Zero the key store's data key. Bounded value, since the process is ending,
+  // but it is what makes "held in memory only while the app runs" true rather
+  // than merely likely.
+  lockKeystore();
   mcpClient.disconnectAll();
   cleanupTools().catch(console.error);
   if (mosaicBotStop) mosaicBotStop().catch(console.error);

@@ -31,6 +31,7 @@ import {
   createStore,
   entryStatus,
   get,
+  hasPassphraseWrap,
   initCredentialStore,
   isExposed,
   isRevealable,
@@ -39,7 +40,9 @@ import {
   put,
   putIfAbsent,
   remove,
+  removeWrap,
   resetCredentialStoreForTest,
+  rewrapExposed,
   rotateDataKey,
   status,
   unlock,
@@ -312,6 +315,146 @@ check("rotation re-seals everything and the secrets still read", () => {
   assert.notStrictEqual(parsed().entries["agent:a1:apiKey"].ct, before, "re-sealed under a new key");
   assert.deepStrictEqual(get("agent:a1:apiKey"), { ok: true, value: "sk-one" });
   assert.deepStrictEqual(get("mcp:w:env"), { ok: true, value: "two" });
+});
+
+// ── found by review: the ways a store could be lost ─────────────────────────
+
+check("a store that cannot be opened here is read-only, including to remove", () => {
+  createStore();
+  put("wallet:evm", "wallet-key", "the only copy", { revealable: true });
+  const before = raw();
+  resetCredentialStoreForTest();
+  resetSafeStorage();
+  safeStorage.decryptString = () => {
+    throw new Error("that keychain is on the other machine");
+  };
+  initCredentialStore();
+
+  assert.strictEqual(remove("wallet:evm").ok, false, "deleting out of a store nothing can read");
+  assert.strictEqual(raw(), before, "the file is byte-identical");
+});
+
+check("a store that appeared on disk is not overwritten by creating one", () => {
+  assert.strictEqual(initCredentialStore(), "absent");
+  createStore();
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
+  const restored = raw();
+  resetCredentialStoreForTest();
+
+  assert.strictEqual(createStore().ok, false, "it did not look only at memory");
+  assert.strictEqual(raw(), restored, "the restored file is untouched");
+});
+
+check("rotating without the passphrase is refused, and with it keeps the way back in", () => {
+  createStore();
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
+  addPassphraseWrap("a good long passphrase");
+
+  assert.strictEqual(rotateDataKey().ok, false, "that would discard the backup silently");
+  assert.strictEqual(hasPassphraseWrap(), true);
+
+  assert.strictEqual(rotateDataKey("a good long passphrase").ok, true);
+  assert.strictEqual(hasPassphraseWrap(), true);
+  resetCredentialStoreForTest();
+  resetSafeStorage();
+  safeStorage.decryptString = () => {
+    throw new Error("no keychain here");
+  };
+  initCredentialStore();
+  assert.strictEqual(unlock("a good long passphrase"), "unlocked", "and it still opens");
+});
+
+check("removing the last wrap that works here is refused", () => {
+  createStore();
+  addPassphraseWrap("a good long passphrase");
+  resetCredentialStoreForTest();
+  resetSafeStorage();
+  safeStorage.decryptString = () => {
+    throw new Error("this keychain cannot undo that wrap");
+  };
+  initCredentialStore();
+  unlock("a good long passphrase");
+
+  // Two wraps remain by count; only one of them opens anything here.
+  assert.strictEqual(removeWrap("passphrase").ok, false);
+  assert.strictEqual(hasPassphraseWrap(), true);
+});
+
+check("rotating is refused while an entry cannot be read", () => {
+  createStore();
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
+  const onDisk = parsed();
+  onDisk.entries["agent:a1:apiKey"].ct = Buffer.from("rubbish").toString("base64");
+  fs.writeFileSync(storePath, JSON.stringify(onDisk));
+  resetCredentialStoreForTest();
+  initCredentialStore();
+  unlock();
+
+  const result = rotateDataKey();
+  assert.strictEqual(result.ok, false, "rotation would make it permanently unreadable");
+  assert.ok(!result.ok && result.reason.includes("agent:a1:apiKey"), "and says which");
+});
+
+check("a weak wrap can be replaced, which is the only way out of one", () => {
+  createStore();
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
+  const onDisk = parsed();
+  onDisk.wraps[0].backend = "basic_text";
+  fs.writeFileSync(storePath, JSON.stringify(onDisk));
+  resetCredentialStoreForTest();
+  useWeakBackend();
+  initCredentialStore();
+
+  assert.strictEqual(isExposed(), true);
+  assert.strictEqual(status(), "unopenable", "the ordinary path refuses it");
+  assert.strictEqual(rewrapExposed("a good long passphrase").ok, true);
+  assert.strictEqual(isExposed(), false, "and it is no longer under a public key");
+  assert.deepStrictEqual(get("agent:a1:apiKey"), { ok: true, value: "sk-value" }, "with nothing lost");
+});
+
+check("a weak wrap beside a good one still counts as exposed", () => {
+  createStore();
+  addPassphraseWrap("a good long passphrase");
+  const onDisk = parsed();
+  onDisk.wraps.find((w: { method: string }) => w.method === "os-keychain").backend = "basic_text";
+  fs.writeFileSync(storePath, JSON.stringify(onDisk));
+  resetCredentialStoreForTest();
+  initCredentialStore();
+  // The data key is still sitting in the file under a fixed public key.
+  assert.strictEqual(isExposed(), true);
+});
+
+check("a file from a later version is left alone, not rewritten as this one", () => {
+  createStore();
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
+  const onDisk = parsed();
+  onDisk.schemaVersion = 2;
+  onDisk.retiredWraps = ["something this build knows nothing about"];
+  const future = JSON.stringify(onDisk);
+  fs.writeFileSync(storePath, future);
+
+  resetCredentialStoreForTest();
+  assert.strictEqual(initCredentialStore(), "unopenable");
+  assert.strictEqual(put("agent:a2:apiKey", "agent-api-key", "v").ok, false);
+  assert.strictEqual(raw(), future, "including the field this build would have dropped");
+});
+
+check("a wrap this build does not understand does not hide the one it does", () => {
+  createStore();
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
+  addPassphraseWrap("a good long passphrase");
+  const onDisk = parsed();
+  onDisk.wraps = [{ method: "hardware-token", slot: 3 }, null, ...onDisk.wraps];
+  fs.writeFileSync(storePath, JSON.stringify(onDisk));
+
+  resetCredentialStoreForTest();
+  resetSafeStorage();
+  safeStorage.decryptString = () => {
+    throw new Error("no keychain here");
+  };
+  initCredentialStore();
+  assert.doesNotThrow(() => unlock("a good long passphrase"));
+  assert.deepStrictEqual(get("agent:a1:apiKey"), { ok: true, value: "sk-value" });
 });
 
 for (const { name, fn } of pending) {
