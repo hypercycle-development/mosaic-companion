@@ -25,12 +25,19 @@ import {
 } from "../../electron/keystore/store";
 import { isStoreReference, referenceFor, resolveReference } from "../../electron/keystore/reference";
 import { readAgents, readAgentsStored, writeAgents } from "../../electron/agents";
+import {
+  encodeEnvEntry,
+  pluginManagerInstance,
+  pluginSecrets,
+  resetPluginManagerForTest,
+} from "../../electron/integrations/mcp/plugin";
 
 let passed = 0;
 const pending: { name: string; fn: () => void }[] = [];
 const check = (name: string, fn: () => void) => pending.push({ name, fn });
 
 const agentsPath = path.join(userDataDir, "ai-agents.json");
+const pluginsPath = path.join(userDataDir, "mcp-plugins.json");
 
 function reset(): void {
   resetUserData();
@@ -38,10 +45,20 @@ function reset(): void {
   enableStubRoundTrip();
   resetCredentialStoreForTest();
   initCredentialStore();
+  resetPluginManagerForTest();
 }
 
 function writeAgentsFile(agents: Record<string, unknown>[]): void {
   fs.writeFileSync(agentsPath, JSON.stringify(agents, null, 2));
+}
+
+function writePluginsFile(plugins: Record<string, unknown>[]): void {
+  fs.writeFileSync(pluginsPath, JSON.stringify(plugins, null, 2));
+}
+
+function storedPlugin(id: string): Record<string, unknown> | undefined {
+  const all = JSON.parse(fs.readFileSync(pluginsPath, "utf8")) as Record<string, unknown>[];
+  return all.find((p) => p.id === id);
 }
 
 function storedAgent(id: string): Record<string, unknown> | undefined {
@@ -197,6 +214,150 @@ check("a key that cannot be decrypted still reads as unavailable, not locked", (
   const agent = readAgents().find((a) => a.id === "a1");
   assert.strictEqual(agent!.apiKeyUnavailable, true);
   assert.ok(!agent!.apiKeyLocked);
+});
+
+// ── the same two directions, for an MCP server ──────────────────────────────
+
+check("an MCP key that is a reference is resolved for the connect call", () => {
+  createStore();
+  put("mcp:p1:apiKey", "mcp-secret", "mcp-live-key");
+  writePluginsFile([
+    { id: "p1", name: "One", transport: "http", url: "http://x", apiKey: referenceFor("mcp:p1:apiKey") },
+  ]);
+  const secrets = pluginSecrets(pluginManagerInstance().get("p1")!);
+  assert.strictEqual(secrets.apiKey, "mcp-live-key");
+  assert.deepStrictEqual(secrets.unreadable, []);
+});
+
+check("the whole environment comes back from one entry", () => {
+  createStore();
+  put("mcp:p1:env", "mcp-secret", encodeEnvEntry({ TOKEN: "t", REGION: "eu" }));
+  writePluginsFile([
+    { id: "p1", name: "One", transport: "stdio", command: "npx", env: referenceFor("mcp:p1:env") },
+  ]);
+  const secrets = pluginSecrets(pluginManagerInstance().get("p1")!);
+  assert.deepStrictEqual(secrets.env, { TOKEN: "t", REGION: "eu" });
+  assert.deepStrictEqual(secrets.unreadable, []);
+});
+
+check("a locked store leaves the key out and says it is locked", () => {
+  createStore();
+  put("mcp:p1:apiKey", "mcp-secret", "mcp-live-key");
+  put("mcp:p1:env", "mcp-secret", encodeEnvEntry({ TOKEN: "t" }));
+  lock();
+  writePluginsFile([
+    {
+      id: "p1",
+      name: "One",
+      transport: "http",
+      url: "http://x",
+      apiKey: referenceFor("mcp:p1:apiKey"),
+      env: referenceFor("mcp:p1:env"),
+    },
+  ]);
+  const secrets = pluginSecrets(pluginManagerInstance().get("p1")!);
+  assert.strictEqual(secrets.apiKey, undefined, "an empty key would read as the server refusing us");
+  assert.strictEqual(secrets.env, undefined);
+  assert.deepStrictEqual(
+    secrets.unreadable.map((u) => `${u.field}:${u.reason}`).sort(),
+    ["apiKey:locked", "env:locked"],
+  );
+});
+
+check("a reference to nothing is reported, not passed on as a value", () => {
+  createStore();
+  writePluginsFile([
+    { id: "p1", name: "One", transport: "http", url: "http://x", apiKey: referenceFor("mcp:gone:apiKey") },
+  ]);
+  const secrets = pluginSecrets(pluginManagerInstance().get("p1")!);
+  assert.strictEqual(secrets.apiKey, undefined);
+  assert.deepStrictEqual(secrets.unreadable, [{ field: "apiKey", reason: "absent" }]);
+});
+
+check("an entry that is not an environment map is corrupt, not empty", () => {
+  createStore();
+  put("mcp:p1:env", "mcp-secret", '["TOKEN=t"]');
+  writePluginsFile([
+    { id: "p1", name: "One", transport: "stdio", command: "npx", env: referenceFor("mcp:p1:env") },
+  ]);
+  const secrets = pluginSecrets(pluginManagerInstance().get("p1")!);
+  assert.strictEqual(secrets.env, undefined);
+  assert.deepStrictEqual(secrets.unreadable, [{ field: "env", reason: "corrupt" }]);
+});
+
+check("a plain key and a plain map are served exactly as they were", () => {
+  // No store at all: the old fields still work, which is what makes a
+  // half-migrated profile an ordinary profile.
+  writePluginsFile([
+    { id: "p1", name: "One", transport: "http", url: "http://x", apiKey: "plain-key" },
+    { id: "p2", name: "Two", transport: "stdio", command: "npx", env: { TOKEN: "t" } },
+  ]);
+  const manager = pluginManagerInstance();
+  assert.strictEqual(pluginSecrets(manager.get("p1")!).apiKey, "plain-key");
+  assert.deepStrictEqual(pluginSecrets(manager.get("p2")!).env, { TOKEN: "t" });
+});
+
+// ── the writes that would destroy it ────────────────────────────────────────
+
+check("listing plugins hands out the reference, never the secret", () => {
+  // The renderer edits what `list()` returned and sends it back. If the list
+  // carried the resolved value, that round trip would write the key over the
+  // reference — so the resolving reader is deliberately not this one.
+  createStore();
+  put("mcp:p1:apiKey", "mcp-secret", "mcp-live-key");
+  const reference = referenceFor("mcp:p1:apiKey");
+  writePluginsFile([{ id: "p1", name: "One", transport: "http", url: "http://x", apiKey: reference }]);
+  assert.strictEqual(pluginManagerInstance().list()[0].apiKey, reference);
+});
+
+check("updating another field leaves a reference exactly as it was", () => {
+  createStore();
+  put("mcp:p1:apiKey", "mcp-secret", "mcp-live-key");
+  put("mcp:p1:env", "mcp-secret", encodeEnvEntry({ TOKEN: "t" }));
+  const keyRef = referenceFor("mcp:p1:apiKey");
+  const envRef = referenceFor("mcp:p1:env");
+  writePluginsFile([
+    {
+      id: "p1",
+      name: "One",
+      transport: "http",
+      url: "http://x",
+      apiKey: keyRef,
+      env: envRef,
+      autoConnect: false,
+    },
+  ]);
+
+  const manager = pluginManagerInstance();
+  manager.update("p1", { autoConnect: true, description: "renamed" });
+
+  assert.strictEqual(storedPlugin("p1")!.apiKey, keyRef, "not overwritten by the round trip");
+  assert.strictEqual(storedPlugin("p1")!.env, envRef);
+  // And both still resolve afterwards, which is the point of the check above.
+  const secrets = pluginSecrets(manager.get("p1")!);
+  assert.strictEqual(secrets.apiKey, "mcp-live-key");
+  assert.deepStrictEqual(secrets.env, { TOKEN: "t" });
+});
+
+check("one secret moving into the store does not disturb the other", () => {
+  createStore();
+  put("mcp:p1:apiKey", "mcp-secret", "mcp-live-key");
+  writePluginsFile([
+    {
+      id: "p1",
+      name: "One",
+      transport: "stdio",
+      command: "npx",
+      apiKey: referenceFor("mcp:p1:apiKey"),
+      env: { TOKEN: "still-here" },
+    },
+  ]);
+  const manager = pluginManagerInstance();
+  put("mcp:p1:env", "mcp-secret", encodeEnvEntry({ TOKEN: "still-here" }));
+  manager.replaceSecretsWithReferences("p1", { env: referenceFor("mcp:p1:env") });
+
+  assert.strictEqual(storedPlugin("p1")!.apiKey, referenceFor("mcp:p1:apiKey"), "untouched");
+  assert.strictEqual(storedPlugin("p1")!.env, referenceFor("mcp:p1:env"));
 });
 
 for (const { name, fn } of pending) {
