@@ -15,6 +15,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Check, Download, Eye, EyeOff, KeyRound, Loader2, Lock } from "lucide-react";
 import { KeystoreBackupWizard } from "./KeystoreBackupWizard";
+import { KEYSTORE_CHANGED, announceKeystoreChange } from "./KeystoreLock";
 import type { KeystoreState } from "../../electron/keystore/ipc";
 
 interface Readiness {
@@ -64,6 +65,12 @@ export const KeystorePanel: React.FC = () => {
 
   useEffect(() => {
     void load();
+    // The lock mark in the bottom bar acts on the same store from a different
+    // component. Without this the panel kept saying "Locked", with its reveal
+    // buttons disabled, after the user had just unlocked from there.
+    const refresh = (): void => void load();
+    window.addEventListener(KEYSTORE_CHANGED, refresh);
+    return () => window.removeEventListener(KEYSTORE_CHANGED, refresh);
   }, [load]);
 
   // A build with no key store bridge, or a profile with nothing stored: there
@@ -194,7 +201,10 @@ export const KeystorePanel: React.FC = () => {
         <KeystoreBackupWizard
           hasPassphrase={state.hasPassphrase}
           onClose={() => setWizard(false)}
-          onChanged={load}
+          onChanged={async () => {
+            await load();
+            announceKeystoreChange();
+          }}
         />
       )}
     </section>

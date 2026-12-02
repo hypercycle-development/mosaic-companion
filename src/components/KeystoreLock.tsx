@@ -23,18 +23,48 @@ import { KeyRound, Loader2, Lock, X } from "lucide-react";
 import type { KeystoreState } from "../../electron/keystore/ipc";
 
 /** What the store's state means for this component, in one word. */
-type Mood = "quiet" | "locked" | "exposed" | "unopenable" | "unprotected";
+type Mood = "quiet" | "locked" | "exposed" | "unopenable" | "unprotected" | "stranded";
+
+/**
+ * Whether the startup prompt has already been raised, kept OUTSIDE the
+ * component. `BottomBar` — and so this — is unmounted on every chat page and
+ * during onboarding, so component state meant the prompt reopened every time
+ * the user came back from AI Chat, having said no each time. "Nothing
+ * re-prompts" has to outlive the component to be true.
+ */
+let promptRaised = false;
+
+/**
+ * Fired on the window after anything changes the store, so the two places that
+ * show its state — this mark and the Keys section of the Access screen — do
+ * not drift apart. They are separate components with separate reads; without
+ * this, unlocking from here left the panel saying "Locked" with its reveal
+ * buttons disabled until something remounted it.
+ */
+export const KEYSTORE_CHANGED = "mosaic:keystore-changed";
+
+export function announceKeystoreChange(): void {
+  window.dispatchEvent(new Event(KEYSTORE_CHANGED));
+}
 
 function moodOf(state: KeystoreState | null): Mood {
   if (!state) return "quiet";
-  if (state.status === "unopenable") return "unopenable";
-  // Exposed outranks locked: a store that opens but is not protected is a
-  // worse thing to be quiet about than one that is merely shut.
+  // EXPOSED IS TESTED FIRST, AND THAT ORDER IS THE WHOLE POINT. A store whose
+  // only wrap is a weak keychain one reports `status: "unopenable"` — the
+  // ordinary unlock refuses to trust that wrap — so testing `unopenable` first
+  // showed the dead-end words to the one state that has a way out, and hid the
+  // re-wrap that exists for it.
   if (state.exposed) return "exposed";
+  if (state.status === "unopenable") return "unopenable";
   // Before locked, because this machine has no store at all and the thing to
   // say is not "unlock" but "nothing is protecting these yet".
   if (state.needsPassphrase) return "unprotected";
-  if (state.status === "locked") return "locked";
+  if (state.status === "locked") {
+    // A keychain that REFUSED looks identical to a store waiting for its
+    // passphrase — except that one of them has no passphrase to wait for.
+    // Asking for one that was never set is a prompt the user cannot satisfy.
+    return state.hasPassphrase ? "locked" : "stranded";
+  }
   return "quiet";
 }
 
@@ -64,6 +94,15 @@ const WORDS: Record<Exclude<Mood, "quiet">, { chip: string; title: string; body:
       "is the same on every machine. Setting a passphrase re-wraps them properly. Until then, " +
       "treat the file as readable by anything running as you.",
   },
+  stranded: {
+    chip: "Keys unreachable",
+    title: "Your stored keys will not open",
+    body:
+      "This machine's keyring refuses the store — most often because its entry was removed, or " +
+      "because the store came from another computer. No passphrase was ever set on it, so there " +
+      "is nothing to type: what is in it cannot be recovered here. Anything that needs a key " +
+      "will ask you for it again.",
+  },
   unopenable: {
     chip: "Keys unreachable",
     title: "Your stored keys cannot be opened",
@@ -77,8 +116,8 @@ const WORDS: Record<Exclude<Mood, "quiet">, { chip: string; title: string; body:
 export const KeystoreLock: React.FC = () => {
   const [state, setState] = useState<KeystoreState | null>(null);
   const [open, setOpen] = useState(false);
-  const [asked, setAsked] = useState(false);
   const [passphrase, setPassphrase] = useState("");
+  const [again, setAgain] = useState("");
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
 
@@ -99,24 +138,41 @@ export const KeystoreLock: React.FC = () => {
   useEffect(() => {
     void (async () => {
       const first = await read();
-      // Asked once, at startup, and only where the user has to do something:
-      // a locked store that needs their passphrase, or a machine that cannot
-      // protect one without them. Never again on its own.
+      // Asked once per run of the app, and only where the user has to do
+      // something: a locked store that needs their passphrase, or a machine
+      // that cannot protect one without them. Never again on its own.
       const mood = moodOf(first);
-      if (!asked && (mood === "locked" || mood === "unprotected")) {
-        setAsked(true);
+      if (!promptRaised && (mood === "locked" || mood === "unprotected")) {
+        promptRaised = true;
         setOpen(true);
       }
     })();
-    // `asked` is deliberately not a dependency: this runs once.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Something else changed the store — the keys panel, most likely. Re-read
+    // rather than keeping a view that has gone stale.
+    const refresh = (): void => void read();
+    window.addEventListener(KEYSTORE_CHANGED, refresh);
+    return () => window.removeEventListener(KEYSTORE_CHANGED, refresh);
   }, [read]);
 
   const mood = moodOf(state);
   if (mood === "quiet") return null;
   const words = WORDS[mood];
 
+  // A passphrase that CREATES something has to be typed twice. The moment it
+  // is accepted, migration moves every secret into the store and removes the
+  // plaintext it came from — so a typo here does not fail, it silently takes
+  // the keys with it. Unlocking needs no confirmation: a wrong one just does
+  // not open, and the user can try again.
+  const isNewSecret = mood === "unprotected" || mood === "exposed";
+  // The two dead ends have nothing to type: no wrap here will open the store,
+  // so a field would be an invitation to guess at something that was never set.
+  const canType = mood !== "unopenable" && mood !== "stranded";
+
   const unlock = async (): Promise<void> => {
+    if (isNewSecret && passphrase !== again) {
+      setFailed("Those two do not match.");
+      return;
+    }
     setBusy(true);
     setFailed(null);
     try {
@@ -129,8 +185,10 @@ export const KeystoreLock: React.FC = () => {
             : await keystore?.unlock(passphrase);
       if (answer?.ok === true) {
         setPassphrase("");
+        setAgain("");
         setOpen(false);
         await read();
+        announceKeystoreChange();
       } else {
         // The wrap's own tag is the check, so a wrong passphrase and a missing
         // wrap arrive the same way. Say the plain thing.
@@ -172,7 +230,7 @@ export const KeystoreLock: React.FC = () => {
 
             <p className="text-xs text-gray-400 leading-relaxed">{words.body}</p>
 
-            {mood !== "unopenable" && (
+            {canType && (
               <>
                 <input
                   type="password"
@@ -180,15 +238,31 @@ export const KeystoreLock: React.FC = () => {
                   value={passphrase}
                   onChange={(event) => setPassphrase(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter" && passphrase.length > 0 && !busy) void unlock();
+                    if (event.key === "Enter" && !isNewSecret && passphrase.length > 0 && !busy) {
+                      void unlock();
+                    }
                   }}
-                  placeholder={
-                    mood === "exposed" || mood === "unprotected"
-                      ? "Choose a passphrase — at least 8 characters"
-                      : "Passphrase"
-                  }
+                  placeholder={isNewSecret ? "Choose a passphrase — at least 8 characters" : "Passphrase"}
                   className="w-full px-3 py-2 text-sm bg-gray-900 border border-gray-800 rounded-lg text-gray-100 placeholder-gray-600 focus:outline-none focus:border-indigo-500"
                 />
+                {isNewSecret && (
+                  <input
+                    type="password"
+                    value={again}
+                    onChange={(event) => setAgain(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && again.length > 0 && !busy) void unlock();
+                    }}
+                    placeholder="And again"
+                    className="w-full px-3 py-2 text-sm bg-gray-900 border border-gray-800 rounded-lg text-gray-100 placeholder-gray-600 focus:outline-none focus:border-indigo-500"
+                  />
+                )}
+                {isNewSecret && (
+                  <p className="text-[11px] text-gray-600">
+                    Nothing here can recover it for you. Your keys move into the store as soon as
+                    you set it, and they come out of the files they are in now.
+                  </p>
+                )}
                 {failed && <p className="text-xs text-red-400">{failed}</p>}
               </>
             )}
@@ -200,14 +274,14 @@ export const KeystoreLock: React.FC = () => {
               >
                 Not now
               </button>
-              {mood !== "unopenable" && (
+              {canType && (
                 <button
                   onClick={() => void unlock()}
-                  disabled={busy || passphrase.length === 0}
+                  disabled={busy || passphrase.length === 0 || (isNewSecret && again.length === 0)}
                   className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:bg-gray-700 disabled:cursor-not-allowed text-white rounded-lg text-sm font-medium transition-colors flex items-center gap-1.5"
                 >
                   {busy ? <Loader2 size={14} className="animate-spin" /> : <KeyRound size={14} />}
-                  {mood === "exposed" || mood === "unprotected" ? "Protect them" : "Unlock"}
+                  {isNewSecret ? "Protect them" : "Unlock"}
                 </button>
               )}
             </div>

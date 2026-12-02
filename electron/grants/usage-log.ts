@@ -57,18 +57,64 @@ function rotateIfNeeded(addingBytes: number): void {
   fs.renameSync(logPath, `${logPath}.1`);
 }
 
+/**
+ * How often one holder's REFUSALS may each write a line, and how many are
+ * collapsed into the next one when they come faster.
+ *
+ * WHY THIS EXISTS, found by review on 2026-12-02: a refusal needs no grant.
+ * Anything that can call the mediator can therefore produce log lines as fast
+ * as it can call — and an add-on, unlike an agent, is not paced by model
+ * turns. Eighty thousand refusals is under a minute at IPC rate and two
+ * rotations, which replaces both the live file and the single `.1` beside it.
+ * The record of what every holder actually read would be gone, erased by the
+ * holder, through a channel that only ever told it "no".
+ *
+ * Allowed uses are never throttled: those are bounded by a real grant, and
+ * they are the half of the record that matters most.
+ */
+const REFUSAL_INTERVAL_MS = 1000;
+const lastRefusalAt = new Map<string, { at: number; suppressed: number }>();
+
+/**
+ * Should this refusal be written, and how many went unwritten before it?
+ * `null` means hold it — the count travels to whichever one is written next,
+ * so the number of attempts survives even when the lines do not.
+ */
+function refusalBudget(holderKey: string, now: number): number | null {
+  const seen = lastRefusalAt.get(holderKey);
+  if (seen && now - seen.at < REFUSAL_INTERVAL_MS) {
+    seen.suppressed += 1;
+    return null;
+  }
+  lastRefusalAt.set(holderKey, { at: now, suppressed: 0 });
+  return seen?.suppressed ?? 0;
+}
+
 /** Append one decision. Returns nothing: no caller may branch on the record. */
 export function recordUse(record: UseRecord, now: number = Date.now()): void {
   if (warned) return;
+
+  const holderKey = `${record.holder.type}:${record.holder.id}`;
+  let suppressed = 0;
+  if (record.outcome === "refused") {
+    const budget = refusalBudget(holderKey, now);
+    if (budget === null) return;
+    suppressed = budget;
+  }
+
   const line = `${JSON.stringify({
     at: new Date(now).toISOString(),
-    holder: `${record.holder.type}:${record.holder.id}`,
+    holder: holderKey,
     verb: record.verb,
     target: record.target,
     outcome: record.outcome,
     ...(record.grantId ? { grant: record.grantId } : {}),
     ...(record.turnId ? { turn: record.turnId } : {}),
     ...(record.reason ? { reason: record.reason } : {}),
+    // The refusals this holder made in the second before this one, which are
+    // not in the file. A reader seeing a large number is seeing a holder that
+    // hammered the mediator, which is worth more than the lines would have been.
+    ...(suppressed > 0 ? { alsoRefused: suppressed } : {}),
   })}\n`;
 
   try {
@@ -85,7 +131,8 @@ export function usageLogPath(): string {
   return logPath;
 }
 
-/** Test seam: clears the write-failure latch. */
+/** Test seam: clears the write-failure latch and the refusal throttle. */
 export function resetUsageLogForTest(): void {
   warned = false;
+  lastRefusalAt.clear();
 }

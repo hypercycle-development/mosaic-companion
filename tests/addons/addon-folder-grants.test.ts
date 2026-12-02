@@ -371,6 +371,29 @@ check("the user's per-file limit refuses as an access refusal, not in its own wo
   assert.deepStrictEqual(list.data, []);
 });
 
+check("a file too big to read refuses like everything else, and is never read at all", async () => {
+  // Found by review 2026-12-02. A grant made on the Access screen carries no
+  // per-file limit, so without a ceiling of our own this was a synchronous
+  // read of the whole file into the main process — an add-on with a grant on a
+  // folder holding a large video could stall every window in the app, at IPC
+  // rate, repeatedly. The size band that could not become a string also threw
+  // out of the handler with its own distinguishable message, which told the
+  // caller the file was there and readable when nothing else here says
+  // anything at all.
+  const docs = dirIn(home, "docs");
+  fileIn(docs, "big.txt", Buffer.alloc(300 * 1024, 0x61));
+  fileIn(docs, "small.txt", "fine");
+  grant(docs, "reader");
+
+  const big = await dispatch("reader", "read", [path.join(docs, "big.txt")]);
+  assert.strictEqual(big.ok, false, "a file over the ceiling was read");
+  const absent = await dispatch("reader", "read", [path.join(docs, "nothing-here.txt")]);
+  assert.strictEqual(big.message, absent.message, "the size refusal is distinguishable");
+
+  const small = await dispatch("reader", "read", [path.join(docs, "small.txt")]);
+  assert.strictEqual(small.data, "fine", "and an ordinary file still reads");
+});
+
 check("an extension list narrows both the listing and the read", async () => {
   const docs = dirIn(home, "docs");
   fileIn(docs, "notes.md", "hello");

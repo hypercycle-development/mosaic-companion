@@ -30,7 +30,7 @@
  */
 
 import { listGrants } from "../../grants";
-import { listFolder, readFile } from "../../grants/mediator";
+import { listFolder, mediate, readFile } from "../../grants/mediator";
 import type { Holder, PathTarget } from "../../grants/types";
 import { assertString, ApiValidationError, type ApiNamespace, type AddonApiContext } from "./types";
 
@@ -39,6 +39,9 @@ const PERMISSION = "folders:read";
 
 /** One answer for every refusal the mediator makes. */
 const NO_ACCESS = "That path is not available to this addon.";
+
+/** The same ceiling the agent-side tool applies, and for a sharper reason here. */
+const MAX_READ_BYTES = 256 * 1024;
 
 /**
  * Built here and only here. `ctx.addonId` came from the webContents map, so a
@@ -106,7 +109,21 @@ export const methods: ApiNamespace = {
   read: {
     permission: PERMISSION,
     handler: (ctx, requested) => {
-      const bytes = readFile([holderFor(ctx)], requirePath(requested));
+      const path = requirePath(requested);
+      const holder = holderFor(ctx);
+
+      // SIZE IS CHECKED BEFORE THE READ, as it is on the agent side, and here
+      // it matters more. `readFile` is a synchronous read of the whole file
+      // into the main process: an add-on with a grant on a folder holding a
+      // large video could stall every window in the app for the length of it,
+      // at IPC rate, repeatedly. It also removed a distinguishable refusal —
+      // a file too large to turn into a string threw out of the handler with
+      // a different message, which told the caller the file was there and
+      // readable when every other refusal says nothing at all.
+      const decision = mediate([holder], "read", path);
+      if (!decision || decision.size > MAX_READ_BYTES) throw new ApiValidationError(NO_ACCESS);
+
+      const bytes = readFile([holder], path);
       if (!bytes) throw new ApiValidationError(NO_ACCESS);
       // A NUL byte is the cheap test for "this is not text", and decoding one
       // as UTF-8 hands back replacement characters that look like a short,

@@ -17,6 +17,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import {
+  app,
   resetUserData,
   resetSafeStorage,
   enableStubRoundTrip,
@@ -29,6 +30,7 @@ import {
   setMessageBoxResponse,
   type BrowserWindowStub,
 } from "../stubs/electron";
+import { readAgentsStored, writeAgents } from "../../electron/agents";
 import {
   createStore,
   initCredentialStore,
@@ -277,6 +279,38 @@ check("creating a store refuses a passphrase too short to be one", async () => {
   };
   assert.strictEqual(result.ok, false);
   assert.ok(result.reason!.includes("8 characters"));
+});
+
+check("unlocking migrates whatever arrived since the store was made", async () => {
+  // Found by review 2026-12-02. A store whose only wrap is a passphrase is
+  // never unlocked at startup — nothing has the passphrase then — so the
+  // startup migration ran once at creation and never again. An agent added
+  // afterwards kept its API key in the plain config file for ever, on exactly
+  // the machines that had just been asked to protect their keys.
+  createStore("a good long passphrase");
+  lock();
+
+  // An agent added while the store was shut, written the way the app writes.
+  const agentsPath = path.join(app.getPath("userData"), "ai-agents.json");
+  fs.writeFileSync(agentsPath, JSON.stringify([{ id: "later", name: "Added later", apiKey: "sk-later" }]));
+  writeAgents(readAgentsStored());
+
+  const opened = (await invokeIpcWithEvent(
+    "secrets:unlock",
+    fromMainFrame(),
+    "a good long passphrase",
+  )) as { ok: boolean; state: { status: string; entries: string[] } };
+  assert.strictEqual(opened.ok, true);
+  assert.ok(
+    opened.state.entries.includes("agent:later:apiKey"),
+    `the later key is still outside the store: ${JSON.stringify(opened.state.entries)}`,
+  );
+
+  const onDisk = JSON.parse(fs.readFileSync(agentsPath, "utf8")) as Record<string, unknown>[];
+  assert.ok(
+    String(onDisk.find((a) => a.id === "later")!.apiKey).startsWith("sec:v1:"),
+    "and the config file still holds the value rather than a reference",
+  );
 });
 
 check("creating a store does not overwrite one that is already there", async () => {

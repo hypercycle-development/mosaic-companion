@@ -84,19 +84,40 @@ export const KeystoreBackupWizard: React.FC<Props> = ({ hasPassphrase, onClose, 
     setProblem(null);
     try {
       const answer = (await keystore?.inspectBackup(passphrase)) as
-        | { ok: boolean; summary?: { entries?: number }; reason?: string; cancelled?: boolean }
+        | {
+            ok: boolean;
+            summary?: { ok?: boolean; ids?: string[]; unreadable?: string[]; reason?: string };
+            reason?: string;
+            cancelled?: boolean;
+          }
         | undefined;
-      if (answer?.ok === true) {
-        const count = answer.summary?.entries;
-        setChecked(
-          typeof count === "number"
-            ? `It opened, and holds ${count} ${count === 1 ? "key" : "keys"}.`
-            : "It opened.",
-        );
-        setStep("done");
-      } else if (answer?.cancelled !== true) {
-        setProblem(answer?.reason ?? "That file did not open with this passphrase.");
+      if (answer?.cancelled === true) return;
+
+      // TWO VERDICTS, AND THE OUTER ONE IS NOT THE ANSWER. `ok` here means the
+      // file could be READ; whether it OPENS is `summary.ok`. Reading only the
+      // outer one told the user their backup was good when they had typed the
+      // wrong passphrase or picked any other .json file — on the one step the
+      // whole flow exists for.
+      if (answer?.ok !== true) {
+        setProblem(answer?.reason ?? "That file could not be read.");
+        return;
       }
+      const summary = answer.summary;
+      if (summary?.ok !== true) {
+        setProblem(summary?.reason ?? "That file did not open with this passphrase.");
+        return;
+      }
+
+      const held = summary.ids?.length ?? 0;
+      const lost = summary.unreadable?.length ?? 0;
+      setChecked(
+        `It opened, and holds ${held} ${held === 1 ? "key" : "keys"}.` +
+          // Entries that are there and do not open would not come back from a
+          // restore, so the one moment the user is looking at the file is the
+          // moment to say so.
+          (lost > 0 ? ` ${lost} more ${lost === 1 ? "entry does" : "entries do"} not open.` : ""),
+      );
+      setStep("done");
     } finally {
       setBusy(false);
     }

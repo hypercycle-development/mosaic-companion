@@ -108,4 +108,40 @@ check("a missing log directory is created", () => {
   assert.strictEqual(lines().length, 1);
 });
 
+// ── a holder cannot erase the record by being refused ───────────────────────
+
+check("a flood of refusals writes one line and counts the rest", () => {
+  // A refusal needs no grant, so anything that can call the mediator can make
+  // log lines as fast as it can call. Unthrottled, an add-on could rotate the
+  // file twice in under a minute and take the record of every holder's real
+  // reads with it — erasing it through a channel that only ever said no.
+  const now = 1_000_000;
+  for (let i = 0; i < 500; i += 1) {
+    recordUse({ holder: agent, verb: "read", target: `/x/${i}`, outcome: "refused" }, now + i);
+  }
+  assert.strictEqual(lines().length, 1, "one line for the burst, not five hundred");
+
+  // The count travels to the next line that is written, so the number of
+  // attempts survives even though the lines do not.
+  recordUse({ holder: agent, verb: "read", target: "/x/later", outcome: "refused" }, now + 5000);
+  const written = lines();
+  assert.strictEqual(written.length, 2);
+  assert.strictEqual(written[1].alsoRefused, 499);
+});
+
+check("the throttle is per holder, and never applies to an allowed use", () => {
+  const now = 2_000_000;
+  const other = { type: "addon" as const, id: "loops" };
+  recordUse({ holder: agent, verb: "read", target: "/a", outcome: "refused" }, now);
+  recordUse({ holder: other, verb: "read", target: "/a", outcome: "refused" }, now);
+  assert.strictEqual(lines().length, 2, "one holder's flood does not silence another's first refusal");
+
+  // Allowed uses are bounded by a real grant and are the half of the record
+  // that matters most, so they are never held back.
+  for (let i = 0; i < 20; i += 1) {
+    recordUse({ holder: agent, verb: "read", target: `/b/${i}`, grantId: "g_1", outcome: "allowed" }, now);
+  }
+  assert.strictEqual(lines().length, 22);
+});
+
 console.log(`\n${passed} checks passed`);

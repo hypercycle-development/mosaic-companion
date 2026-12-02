@@ -33,10 +33,12 @@ import {
   listEntryIds,
   lock,
   rewrapExposed,
+  silentUnlockHasFailed,
   status,
   unlock,
   unopenableReason,
 } from "./store";
+import { migrateSecrets } from "./migrate";
 import { createProtectedStore, needsPassphraseToStart } from "./startup";
 
 function isMainFrameOfMainWindow(event: IpcMainInvokeEvent, mainWindow: BrowserWindow | null): boolean {
@@ -55,6 +57,15 @@ export interface KeystoreState {
    * "absent", which is also what a machine with nothing to store reads.
    */
   needsPassphrase: boolean;
+  /**
+   * True when a silent unlock was tried and no wrap opened the store.
+   *
+   * Without it, a keychain that REFUSED looks exactly like a store waiting for
+   * a passphrase — and if there is no passphrase wrap, asking for one is asking
+   * for something that was never set. A screen that cannot tell those apart
+   * tells the user to type a passphrase that will never work.
+   */
+  silentUnlockFailed: boolean;
   /** A backup is possible, or would be once a passphrase is set. */
   hasPassphrase: boolean;
   /** Ids only — what a backup would contain, and what is locked away. */
@@ -69,6 +80,7 @@ export function keystoreState(): KeystoreState {
     status: current,
     exposed: isExposed(),
     needsPassphrase: needsPassphraseToStart(),
+    silentUnlockFailed: silentUnlockHasFailed(),
     hasPassphrase: hasPassphraseWrap(),
     entries: listEntryIds(),
     ...(current === "unopenable" ? { unopenable: unopenableReason() } : {}),
@@ -115,6 +127,23 @@ export function registerKeystoreIpc(getMainWindow: () => BrowserWindow | null): 
       return { ok: false, reason: "A passphrase must be text" };
     }
     const result = unlock(passphrase as string | undefined);
+    // MIGRATE ON EVERY SUCCESSFUL UNLOCK, not only at startup. A store whose
+    // only wrap is a passphrase is never unlocked at startup — nothing has the
+    // passphrase then — so `startKeystore`'s migration never ran for it after
+    // the first time. An agent added later kept its API key in the plain
+    // config file for ever, on exactly the machines that had just been asked
+    // to protect their keys. Migration is idempotent: an already-moved secret
+    // is counted as done and nothing is rewritten.
+    if (result === "unlocked") {
+      const moved = migrateSecrets();
+      const count = moved.agents.moved + moved.mcp.moved;
+      if (count > 0) console.log(`[keystore] moved ${count} secret(s) in after unlock`);
+      if (moved.agents.failed.length > 0 || moved.mcp.failed.length > 0) {
+        console.error(
+          `[keystore] could not move: ${[...moved.agents.failed, ...moved.mcp.failed].join(", ")}`,
+        );
+      }
+    }
     return { ok: result === "unlocked", state: keystoreState() };
   });
 
