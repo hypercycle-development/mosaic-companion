@@ -478,6 +478,20 @@ export function listEntryIds(): string[] {
   return file ? Object.keys(file.entries) : [];
 }
 
+/** True when this store can be opened somewhere other than this machine. */
+export function hasPassphraseWrap(): boolean {
+  return file ? file.wraps.some((wrap) => wrap.method === "passphrase") : false;
+}
+
+/**
+ * A copy of the file as it stands, for a caller writing a backup. A copy
+ * rather than the live object: everything in it is ciphertext, but a caller
+ * able to edit the live wraps could drop the one holding the data key.
+ */
+export function snapshot(): StoreFile | null {
+  return file ? (JSON.parse(JSON.stringify(file)) as StoreFile) : null;
+}
+
 export function isRevealable(id: string): boolean {
   const entry = file?.entries[id];
   return entry?.kind === "wallet-key" && entry.revealable === true;
