@@ -20,7 +20,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { GrantRow, ResourceKind } from "../../electron/grants/surface";
+import type { GrantRow, PickResult, ResourceKind } from "../../electron/grants/surface";
 import type { Holder, Scope } from "../../electron/grants/types";
 
 // =============================================================================
@@ -274,6 +274,35 @@ const HolderPicker: React.FC<{
 /** A refusal that never opened a dialog would spin, so reopening is bounded. */
 const MAX_PICKER_REOPENS = 4;
 
+/**
+ * A channel nothing has registered REJECTS rather than answering, so every call
+ * out of this page is caught. Without it the page sits on "Reading the grant
+ * records…" for ever and says nothing about why — which is what it did the
+ * first time it was run against a build whose handlers were not wired up yet.
+ */
+async function callMain<T>(work: Promise<T> | undefined): Promise<T | { error: string }> {
+  try {
+    const result = await work;
+    if (result === undefined) return { error: "This build has no grants bridge." };
+    return result;
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** The error a caught call carries, or null when it answered. */
+function failure(result: unknown): string | null {
+  if (result && typeof result === "object" && "success" in result) {
+    return (result as { success: boolean }).success === true
+      ? null
+      : (result as { error?: string }).error ?? "The grant records refused that.";
+  }
+  if (result && typeof result === "object" && "error" in result) {
+    return (result as { error: string }).error;
+  }
+  return "The grant records could not be reached.";
+}
+
 export const GrantsPage: React.FC = () => {
   const [rows, setRows] = useState<GrantRow[]>([]);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
@@ -286,33 +315,39 @@ export const GrantsPage: React.FC = () => {
   const [granting, setGranting] = useState(false);
 
   const load = useCallback(async (): Promise<void> => {
-    const result = await window.electronAPI?.grants?.list();
-    // `=== true`: a refused channel answers `{ success: false }`, and treating
-    // that as an empty list would say the user granted nothing.
-    if (result?.success === true) {
-      setRows(result.rows ?? []);
+    const result = await callMain(window.electronAPI?.grants?.list());
+    const error = failure(result);
+    // A refusal is never read as an empty list: that would tell the user they
+    // had granted nothing, which is a false statement rather than a missing one.
+    if (error) setNotice(error);
+    else {
+      setRows((result as { rows?: GrantRow[] }).rows ?? []);
       setNotice(null);
-    } else {
-      setNotice(result?.error ?? "This screen could not reach the grant records.");
     }
     setLoading(false);
   }, []);
 
   const loadCandidates = useCallback(async (): Promise<void> => {
-    const [agents, addons] = await Promise.all([
-      window.electronAPI?.aiAgents?.get() ?? [],
-      window.electronAPI?.addons?.list() ?? [],
-    ]);
-    setCandidates([
-      ...agents.map((agent) => ({
-        holder: { type: "agent" as const, id: String(agent.id) },
-        name: agent.name,
-      })),
-      ...addons.map((addon) => ({
-        holder: { type: "addon" as const, id: addon.id },
-        name: addon.name,
-      })),
-    ]);
+    try {
+      const [agents, addons] = await Promise.all([
+        window.electronAPI?.aiAgents?.get() ?? [],
+        window.electronAPI?.addons?.list() ?? [],
+      ]);
+      setCandidates([
+        ...agents.map((agent) => ({
+          holder: { type: "agent" as const, id: String(agent.id) },
+          name: agent.name,
+        })),
+        ...addons.map((addon) => ({
+          holder: { type: "addon" as const, id: addon.id },
+          name: addon.name,
+        })),
+      ]);
+    } catch {
+      // Names only. Without them the rows show holder ids, which is worse to
+      // read but not wrong, so this is not worth a banner.
+      setCandidates([]);
+    }
   }, []);
 
   useEffect(() => {
@@ -341,7 +376,12 @@ export const GrantsPage: React.FC = () => {
   const pickFolder = async (): Promise<void> => {
     setRefusal(null);
     for (let attempt = 0; attempt < MAX_PICKER_REOPENS; attempt += 1) {
-      const result = await window.electronAPI?.grants?.pickFolder();
+      const answer = await callMain(window.electronAPI?.grants?.pickFolder());
+      if (answer && typeof answer === "object" && "error" in answer) {
+        setNotice((answer as { error: string }).error);
+        return;
+      }
+      const result = answer as PickResult;
       if (!result || result.cancelled) return;
       if (result.refused) {
         // Named, and the picker opens again. There is nothing to click through:
@@ -361,11 +401,13 @@ export const GrantsPage: React.FC = () => {
   const grant = async (holders: Holder[]): Promise<void> => {
     if (!picked) return;
     setGranting(true);
-    const result = await window.electronAPI?.grants?.create(picked.path, holders);
+    const answer = await callMain(window.electronAPI?.grants?.create(picked.path, holders));
     setGranting(false);
+    const result = answer as { success?: boolean; results?: { holder: Holder | null; success: boolean; error?: string }[] };
     const failures = (result?.results ?? []).filter((r) => r.success !== true);
-    if (result?.success !== true) {
-      setNotice(result?.error ?? failures[0]?.error ?? "That folder was not granted.");
+    const error = failure(answer);
+    if (error) {
+      setNotice(failures[0]?.error ?? error);
     } else if (failures.length > 0) {
       setNotice(
         `Granted to ${holders.length - failures.length} of ${holders.length}: ${failures
@@ -381,10 +423,12 @@ export const GrantsPage: React.FC = () => {
 
   const revoke = async (row: GrantRow): Promise<void> => {
     setBusyId(row.id);
-    const result = await window.electronAPI?.grants?.revoke(row.id);
+    const answer = await callMain(window.electronAPI?.grants?.revoke(row.id));
     setBusyId(null);
-    if (result?.success !== true) {
-      setNotice(result?.error ?? "That grant could not be revoked.");
+    const result = answer as { persisted?: boolean };
+    const error = failure(answer);
+    if (error) {
+      setNotice(error);
     } else if (result.persisted === false) {
       // Revoked now, back after a restart. A boolean would lose that.
       setNotice(
