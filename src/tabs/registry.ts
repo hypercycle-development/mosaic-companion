@@ -22,6 +22,7 @@ import {
   INTERNAL_MULTI_CHAT_URL,
   INTERNAL_WEB3_URL,
   INTERNAL_VAULT_URL,
+  INTERNAL_GRANTS_URL,
   INTERNAL_IDE_URL,
   INTERNAL_SANDBOX_URL,
   INTERNAL_SETTINGS_URL,
@@ -54,6 +55,10 @@ export const CORE_TABS: CoreTabDef[] = [
   { id: "multi-chat", label: "Chat Rooms", icon: "MessageSquare", url: INTERNAL_MULTI_CHAT_URL, toggleable: false, order: 40, description: "Multi-user rooms — invite agents with @mentions" },
   { id: "web3", label: "Web3", icon: "Eth", url: INTERNAL_WEB3_URL, toggleable: false, order: 50, description: "Built-in Web3 wallet for on-chain interactions" },
   { id: "vault", label: "Vault", icon: "Lock", url: INTERNAL_VAULT_URL, toggleable: false, order: 60, description: "Named boxes for your own data — you choose which agents can read them" },
+  // Its own tab rather than a section inside Vault: a pending grant request has
+  // to be seen without going looking, which means a badge, which means the
+  // sidebar. Grants will carry secrets, boxes and buckets too, not Vault alone.
+  { id: "grants", label: "Access", icon: "Shield", url: INTERNAL_GRANTS_URL, toggleable: false, order: 70, description: "What your agents and addons may reach, and what you can take back" },
   // HyperInsight is no longer a core tab — it's an addon tab
   // now (mosaic-open-platform/addons/hyperinsight, mounted via the generic addon
   // tab mechanism). See ContentArea.tsx for the old

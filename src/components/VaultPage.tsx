@@ -17,6 +17,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { AIAgentConfig, PROVIDER_INFO } from "../types/ai";
+import { INTERNAL_GRANTS_URL } from "../types/types";
 
 // =============================================================================
 // Types (mirrors electron/integrations/vault/types.ts)
@@ -583,7 +584,7 @@ const BoxCard: React.FC<{
 // Vault Page
 // =============================================================================
 
-export const VaultPage: React.FC = () => {
+export const VaultPage: React.FC<{ onNavigate?: (url: string) => void }> = ({ onNavigate }) => {
   const [boxes, setBoxes] = useState<VaultBox[]>([]);
   const [agents, setAgents] = useState<AIAgentConfig[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -736,18 +737,33 @@ export const VaultPage: React.FC = () => {
           </div>
         </div>
 
-        {!showAddForm && (
-          <button
-            onClick={() => {
-              setShowAddForm(true);
-              setError(null);
-            }}
-            className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-medium transition-colors text-sm"
-          >
-            <Plus size={16} />
-            New Box
-          </button>
-        )}
+        <div className="flex items-center gap-2">
+          {/* Boxes are one kind of access among several, and the rest live on
+              the Access tab. One interface, easy to get back from. */}
+          {onNavigate && (
+            <button
+              onClick={() => onNavigate(INTERNAL_GRANTS_URL)}
+              className="flex items-center gap-2 px-3 py-2 text-gray-400 hover:text-gray-200 border border-gray-800 hover:border-gray-700 rounded-lg transition-colors text-sm"
+              title="Folders and other access your agents hold"
+            >
+              <Shield size={14} />
+              All access
+            </button>
+          )}
+
+          {!showAddForm && (
+            <button
+              onClick={() => {
+                setShowAddForm(true);
+                setError(null);
+              }}
+              className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-medium transition-colors text-sm"
+            >
+              <Plus size={16} />
+              New Box
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Storage notice. Unconditional and deliberately so: box contents are

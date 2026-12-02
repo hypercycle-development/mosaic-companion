@@ -1,6 +1,8 @@
 import type { AIAgentConfig, ChatSession } from './types/ai';
 import type { ChatSettings, Room, StoredMessage, Member } from './types/chat';
 import type { ToolManifest, InstalledTool, ChronicleSource, ChronicleEntryType, ChronicleEntry, ChronicleQuery } from './electron/integrations/sandbox/types';
+import type { GrantRow, PickResult } from './electron/grants/surface';
+import type { Holder } from './electron/grants/types';
 
 declare global {
   // Vault types
@@ -348,6 +350,31 @@ declare global {
           error?: string;
         }>;
         deleteEntry: (boxId: string, entryId: string) => Promise<{ success: boolean; error?: string }>;
+      };
+
+      /**
+       * Folder access held by agents and addons. Every channel answers only the
+       * main window's main frame, so a failure here is a refusal rather than an
+       * error to retry.
+       */
+      grants: {
+        list: () => Promise<{ success: boolean; rows?: GrantRow[]; error?: string }>;
+        /**
+         * `persisted: false` with `success: true` is a real state: revoked for
+         * this session, granted again after a restart. Say so rather than
+         * collapsing it into a boolean.
+         */
+        revoke: (id: string) => Promise<{ success: boolean; persisted?: boolean; error?: string }>;
+        /** Opens the picker. Nothing else makes a path grantable. */
+        pickFolder: () => Promise<PickResult>;
+        create: (
+          folder: string,
+          holders: Holder[],
+        ) => Promise<{
+          success: boolean;
+          error?: string;
+          results?: { holder: Holder | null; success: boolean; id?: string; error?: string }[];
+        }>;
       };
 
       // HyperInsight moved wholesale into its own addon — no

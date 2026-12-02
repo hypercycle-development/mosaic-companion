@@ -397,6 +397,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
     deleteEntry: (boxId: string, entryId: string) =>
       ipcRenderer.invoke("vault:delete-entry", boxId, entryId),
   },
+  // Grants — folder access held by agents and addons. Making one is two calls:
+  // `pickFolder` opens the picker in the main process and is the only way a
+  // path becomes grantable, then `create` names the holders.
+  grants: {
+    list: () => ipcRenderer.invoke("grants:list"),
+    revoke: (id: string) => ipcRenderer.invoke("grants:revoke", id),
+    pickFolder: () => ipcRenderer.invoke("grants:pick-folder"),
+    create: (folder: string, holders: { type: string; id: string }[]) =>
+      ipcRenderer.invoke("grants:create", folder, holders),
+  },
 });
 
 contextBridge.exposeInMainWorld("chatAPI", chatAPI);
