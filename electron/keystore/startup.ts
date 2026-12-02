@@ -23,25 +23,48 @@ import {
   unlock,
 } from "./store";
 import { migrateSecrets, type MigrationReport } from "./migrate";
+import { pluginManagerInstance } from "../integrations/mcp/plugin";
 
 export interface StartupReport {
   status: ReturnType<typeof status>;
   /** True when the data key is protected by something that is not protection. */
   exposed: boolean;
   created: boolean;
-  migrated?: { agents: MigrationReport };
+  migrated?: { agents: MigrationReport; mcp: MigrationReport };
   note?: string;
 }
 
-/** Is anything still living in an older place? Cheap, and reads no secret. */
+/**
+ * Is anything still living in an older place?
+ *
+ * Both kinds, not only agent keys: a profile whose only unmigrated secrets
+ * belong to MCP plugins would otherwise answer no, no store would be created,
+ * and nothing would ever move.
+ *
+ * Note that this is not as cheap as it looks — `readAgentsStored` reads the
+ * agents file and may rewrite it, for reasons of its own that predate this.
+ */
 function hasSecretsToMove(): boolean {
+  const unmigrated = (value: unknown): boolean =>
+    typeof value === "string" && value !== "" && !isStoreReference(value);
+
   try {
-    return readAgentsStored().some(
-      (agent) =>
-        typeof agent.apiKey === "string" && agent.apiKey !== "" && !isStoreReference(agent.apiKey),
-    );
+    if (readAgentsStored().some((agent) => unmigrated(agent.apiKey))) return true;
   } catch (error) {
-    console.error(`[keystore] could not check for secrets to move: ${getErrorMessage(error)}`);
+    console.error(`[keystore] could not check the agents for secrets to move: ${getErrorMessage(error)}`);
+  }
+
+  try {
+    return pluginManagerInstance()
+      .list()
+      .some(
+        (plugin) =>
+          unmigrated(plugin.apiKey) ||
+          (plugin.env !== undefined && plugin.env !== null && !isStoreReference(plugin.env) &&
+            Object.keys(plugin.env as Record<string, unknown>).length > 0),
+      );
+  } catch (error) {
+    console.error(`[keystore] could not check the MCP plugins for secrets to move: ${getErrorMessage(error)}`);
     return false;
   }
 }

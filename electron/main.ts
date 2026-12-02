@@ -631,12 +631,17 @@ app.whenReady().then(() => {
         (keystore.created ? ", created" : "") +
         (keystore.exposed ? ", EXPOSED — the user needs a passphrase" : "") +
         (keystore.note ? ` — ${keystore.note}` : "") +
-        (keystore.migrated ? `, moved ${keystore.migrated.agents.moved} agent key(s)` : ""),
+        (keystore.migrated
+          ? `, moved ${keystore.migrated.agents.moved} agent and ${keystore.migrated.mcp.moved} MCP secret(s)`
+          : ""),
     );
-    if (keystore.migrated && keystore.migrated.agents.unreadable.length > 0) {
+    const unreadable = keystore.migrated
+      ? [...keystore.migrated.agents.unreadable, ...keystore.migrated.mcp.unreadable]
+      : [];
+    if (unreadable.length > 0) {
       console.warn(
-        `[keystore] these agents' keys were already unreadable and must be entered again: ` +
-          keystore.migrated.agents.unreadable.join(", "),
+        `[keystore] these secrets were already unreadable and must be entered again: ` +
+          unreadable.join(", "),
       );
     }
   } catch (e) {
