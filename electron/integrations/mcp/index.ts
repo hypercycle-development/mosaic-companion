@@ -10,7 +10,8 @@
 
 import { BrowserWindow, ipcMain } from "electron";
 import { MCPClient } from "./MCPClient";
-import { MCPPluginManager } from "./plugin";
+import { pluginManagerInstance, pluginSecrets } from "./plugin";
+import type { MCPPlugin, PluginSecrets } from "./plugin";
 import type { MCPServerConfig } from "./MCPClient";
 
 // =============================================================================
@@ -18,9 +19,29 @@ import type { MCPServerConfig } from "./MCPClient";
 // =============================================================================
 
 const mcpClient = new MCPClient({ debug: true });
-const pluginManager = new MCPPluginManager();
+const pluginManager = pluginManagerInstance();
 
 let mainWindow: BrowserWindow | null = null;
+
+// =============================================================================
+// Secrets
+// =============================================================================
+
+/**
+ * Why a plugin cannot be connected right now, in words for the user, or null.
+ *
+ * Must never contain "not found": `executeToolCall` retries any registry error
+ * holding that substring against MCP, so a refusal saying it would re-run the
+ * call by another route.
+ */
+function secretRefusal(plugin: MCPPlugin, secrets: PluginSecrets): string | null {
+  if (secrets.unreadable.length === 0) return null;
+  const fields = secrets.unreadable.map((u) => (u.field === "env" ? "environment" : "API key"));
+  const locked = secrets.unreadable.some((u) => u.reason === "locked");
+  return locked
+    ? `"${plugin.name}" keeps its ${fields.join(" and ")} in the key store, which is locked. Unlock it to connect.`
+    : `"${plugin.name}" has no readable ${fields.join(" or ")} in the key store. Enter it again in the MCP Servers panel.`;
+}
 
 /** Called from main.ts after the window is created */
 export function setMainWindow(win: BrowserWindow): void {
@@ -35,14 +56,22 @@ export async function initPlugins(): Promise<void> {
   const plugins = pluginManager.list().filter((p) => p.autoConnect);
   for (const plugin of plugins) {
     try {
+      const secrets = pluginSecrets(plugin);
+      const refused = secretRefusal(plugin, secrets);
+      if (refused) {
+        // Auto-connect runs before the store is necessarily unlocked. Starting
+        // the server without its key would look like the server refusing us.
+        console.error(`[MCP] Auto-connect skipped: ${refused}`);
+        continue;
+      }
       await mcpClient.connect({
         name: plugin.name,
         transport: plugin.transport,
         command: plugin.command,
         args: plugin.args,
-        env: plugin.env,
+        env: secrets.env,
         url: plugin.url,
-        apiKey: plugin.apiKey,
+        apiKey: secrets.apiKey,
       });
     } catch (e) {
       console.error(`[MCP] Auto-connect failed for plugin "${plugin.name}":`, e);
@@ -253,15 +282,18 @@ ipcMain.handle("mcp:remove-plugin", (_event, id: string) => {
 ipcMain.handle("mcp:connect-plugin", async (_event, id: string) => {
   const plugin = pluginManager.get(id);
   if (!plugin) return { success: false, error: `Plugin "${id}" not found` };
+  const secrets = pluginSecrets(plugin);
+  const refused = secretRefusal(plugin, secrets);
+  if (refused) return { success: false, error: refused };
   try {
     await mcpClient.connect({
       name: plugin.name,
       transport: plugin.transport,
       command: plugin.command,
       args: plugin.args,
-      env: plugin.env,
+      env: secrets.env,
       url: plugin.url,
-      apiKey: plugin.apiKey,
+      apiKey: secrets.apiKey,
     });
     return { success: true };
   } catch (error) {

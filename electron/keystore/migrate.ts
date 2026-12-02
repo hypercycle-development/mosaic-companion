@@ -14,6 +14,11 @@
 import { getErrorMessage } from "../utils";
 import { readAgentsStored, writeAgents, type AIAgent } from "../agents";
 import { decryptKey, isEncryptedKey } from "../agentKeyCrypto";
+import {
+  encodeEnvEntry,
+  pluginManagerInstance,
+  type MCPPlugin,
+} from "../integrations/mcp/plugin";
 import { isStoreReference, referenceFor } from "./reference";
 import { get, put, status } from "./store";
 
@@ -106,10 +111,99 @@ export function migrateAgentKeys(): MigrationReport {
   return report;
 }
 
+export function mcpApiKeyId(pluginId: string): string {
+  return `mcp:${pluginId}:apiKey`;
+}
+
+export function mcpEnvId(pluginId: string): string {
+  return `mcp:${pluginId}:env`;
+}
+
+/**
+ * Move MCP server secrets into the store: the API key, and the whole `env` map
+ * as one JSON entry.
+ *
+ * The map moves whole rather than per variable, because deciding per field
+ * which value is a secret would fall to whoever adds the next field.
+ *
+ * Counted per secret, not per plugin: a server whose key moves and whose map
+ * does not is one move and one failure, and the one that failed is retried next
+ * launch on its own.
+ */
+export function migrateMcpSecrets(): MigrationReport {
+  const report: MigrationReport = { moved: 0, alreadyDone: 0, unreadable: [], failed: [] };
+
+  if (status() !== "unlocked") {
+    report.skipped = "the store is not unlocked";
+    return report;
+  }
+
+  let manager: ReturnType<typeof pluginManagerInstance>;
+  let plugins: MCPPlugin[];
+  try {
+    manager = pluginManagerInstance();
+    plugins = manager.list();
+  } catch (error) {
+    report.skipped = `the MCP plugins could not be read: ${getErrorMessage(error)}`;
+    return report;
+  }
+
+  for (const plugin of plugins) {
+    const references: { apiKey?: string; env?: string } = {};
+
+    if (typeof plugin.apiKey === "string" && plugin.apiKey !== "") {
+      if (isStoreReference(plugin.apiKey)) {
+        report.alreadyDone += 1;
+      } else {
+        const id = mcpApiKeyId(plugin.id);
+        if (store(id, plugin.apiKey)) references.apiKey = referenceFor(id);
+        else report.failed.push(`${plugin.id}:apiKey`);
+      }
+    }
+
+    if (typeof plugin.env === "string") {
+      // A string is either a reference, already done, or a corruption that has
+      // no map in it to move. Neither is overwritten.
+      if (isStoreReference(plugin.env)) report.alreadyDone += 1;
+      else report.unreadable.push(`${plugin.id}:env`);
+    } else if (plugin.env && Object.keys(plugin.env).length > 0) {
+      const id = mcpEnvId(plugin.id);
+      if (store(id, encodeEnvEntry(plugin.env))) references.env = referenceFor(id);
+      else report.failed.push(`${plugin.id}:env`);
+    }
+
+    const moving = Object.keys(references).length;
+    if (moving === 0) continue;
+
+    if (manager.replaceSecretsWithReferences(plugin.id, references)) {
+      report.moved += moving;
+    } else {
+      // The store holds copies the file does not point at, which is safe: the
+      // old fields are intact and still served, and the next run writes the
+      // same secrets over the same ids.
+      for (const field of Object.keys(references)) report.failed.push(`${plugin.id}:${field}`);
+    }
+  }
+
+  return report;
+}
+
+/**
+ * Write one secret and prove it can be read back before anything replaces it.
+ * A store that accepted a write and cannot return it is a store this secret
+ * must not move into.
+ */
+function store(id: string, value: string): boolean {
+  const written = put(id, "mcp-secret", value);
+  if (!written.ok) return false;
+  const readBack = get(id);
+  return readBack.ok === true && readBack.value === value;
+}
+
 /**
  * Everything that migrates, in one call, for a caller at startup. More passes
  * join this as their readers learn to resolve a reference.
  */
-export function migrateSecrets(): { agents: MigrationReport } {
-  return { agents: migrateAgentKeys() };
+export function migrateSecrets(): { agents: MigrationReport; mcp: MigrationReport } {
+  return { agents: migrateAgentKeys(), mcp: migrateMcpSecrets() };
 }
