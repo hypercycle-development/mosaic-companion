@@ -210,15 +210,29 @@ check("a reveal asks again and a cancel returns nothing", async () => {
 });
 
 check("agreeing to the dialog does not reveal something that is not revealable", async () => {
+  // A wallet key is the one kind that can be generated rather than typed, so
+  // it is shown only when whoever wrote it said it could be.
   createStore();
-  put("agent:a1:apiKey", "agent-api-key", "sk-value", { revealable: true });
+  put("wallet:generated", "wallet-key", "seed", { revealable: false });
+  setMessageBoxResponse(0);
+  const result = (await invokeIpcWithEvent("secrets:reveal", fromMainFrame(), "wallet:generated")) as {
+    ok: boolean;
+    value?: string;
+  };
+  assert.strictEqual(result.ok, false, "the dialog is not what decides it");
+  assert.ok(!result.value);
+});
+
+check("a key the user typed in comes back once they agree to the dialog", async () => {
+  createStore();
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
   setMessageBoxResponse(0);
   const result = (await invokeIpcWithEvent("secrets:reveal", fromMainFrame(), "agent:a1:apiKey")) as {
     ok: boolean;
     value?: string;
   };
-  assert.strictEqual(result.ok, false, "only a wallet key is ever revealable");
-  assert.ok(!result.value);
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.value, "sk-value");
 });
 
 check("a locked store reveals nothing even with the dialog agreed", async () => {

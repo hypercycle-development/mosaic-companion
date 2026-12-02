@@ -138,10 +138,22 @@ check("absent, present, remove, and never overwriting by accident", () => {
   assert.strictEqual(remove("wallet:evm").ok, false, "removing twice is not a success");
 });
 
-check("an api key is not revealable however it was written", () => {
+check("the kinds the user typed in are revealable, and a wallet key still needs its flag", () => {
+  // Widened 2026-12-02: an API key and an MCP secret are things the user
+  // entered and could once read back from a file, so hiding them for ever is
+  // the store taking something away. A wallet key is the one kind that can be
+  // GENERATED rather than typed, so it keeps the explicit flag.
   createStore();
-  put("agent:a1:apiKey", "agent-api-key", "v", { revealable: true });
-  assert.strictEqual(isRevealable("agent:a1:apiKey"), false, "only a wallet key can be revealed");
+  put("agent:a1:apiKey", "agent-api-key", "v");
+  put("mcp:s1:apiKey", "mcp-secret", "v");
+  put("wallet:evm", "wallet-key", "seed");
+  put("wallet:other", "wallet-key", "seed", { revealable: true });
+
+  assert.strictEqual(isRevealable("agent:a1:apiKey"), true);
+  assert.strictEqual(isRevealable("mcp:s1:apiKey"), true);
+  assert.strictEqual(isRevealable("wallet:evm"), false, "a wallet key without the flag stays hidden");
+  assert.strictEqual(isRevealable("wallet:other"), true);
+  assert.strictEqual(isRevealable("nothing:here"), false, "and an id with no entry is not revealable");
 });
 
 // ── an edited file ──────────────────────────────────────────────────────────

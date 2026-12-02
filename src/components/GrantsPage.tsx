@@ -20,6 +20,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { KeystorePanel } from "./KeystorePanel";
 import type { GrantRow, PickResult, ResourceKind } from "../../electron/grants/surface";
 import type { Holder, Scope } from "../../electron/grants/types";
 
@@ -614,6 +615,12 @@ export const GrantsPage: React.FC = () => {
           </section>
         ))
       )}
+
+      {/* The stored keys, below the grants and on the same screen: the same
+          question asked of a different kind of thing, and where the bottom
+          bar's lock mark sends the user. It renders nothing when there is no
+          store. */}
+      <KeystorePanel />
     </div>
   );
 };

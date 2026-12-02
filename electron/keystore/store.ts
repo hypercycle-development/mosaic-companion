@@ -671,9 +671,35 @@ export function snapshot(): StoreFile | null {
   return file ? (JSON.parse(JSON.stringify(file)) as StoreFile) : null;
 }
 
+/**
+ * May this entry be shown back to the user?
+ *
+ * A WALLET KEY NEEDS THE FLAG, unchanged: it is the one kind that can be
+ * generated rather than typed, so whoever writes it says explicitly whether a
+ * copy may leave again.
+ *
+ * THE OTHER TWO KINDS ARE REVEALABLE BY WHAT THEY ARE. An API key and an MCP
+ * server's secret are things the user typed in, and the migration took away
+ * the file they could have read them back from. Widened 2026-12-02 on Robert's
+ * decision: for an agent key it adds no exposure at all, since the Agents
+ * screen already shows it behind an eye toggle and the renderer holds it
+ * decrypted to make the provider call; for an MCP secret it restores a look
+ * the user never actually had, because that panel has no edit form.
+ *
+ * What this is NOT is a way for anything but the user to get a value: the
+ * channel behind it answers only the main window's main frame, it raises its
+ * own confirmation, and no store operation is a tool or an add-on API method.
+ */
+const REVEALABLE_BY_KIND: ReadonlySet<SecretKind> = new Set<SecretKind>([
+  "agent-api-key",
+  "mcp-secret",
+]);
+
 export function isRevealable(id: string): boolean {
   const entry = file?.entries[id];
-  return entry?.kind === "wallet-key" && entry.revealable === true;
+  if (!entry) return false;
+  if (entry.kind === "wallet-key") return entry.revealable === true;
+  return REVEALABLE_BY_KIND.has(entry.kind);
 }
 
 /** Test seam. */

@@ -52,13 +52,22 @@ check("a wallet key marked revealable can be shown", () => {
   assert.deepStrictEqual(reveal("wallet:evm"), { ok: true, value: "seed words here" });
 });
 
-check("nothing else can be, and the refusals are identical", () => {
+check("a key the user typed in can be shown back to them", () => {
+  // Widened 2026-12-02. The migration moved these out of files the user could
+  // read, so refusing for ever would be the store taking something away.
   createStore();
-  put("agent:a1:apiKey", "agent-api-key", "sk-value", { revealable: true });
+  put("agent:a1:apiKey", "agent-api-key", "sk-value");
+  put("mcp:s1:env", "mcp-secret", "TOKEN=abc");
+  assert.deepStrictEqual(reveal("agent:a1:apiKey"), { ok: true, value: "sk-value" });
+  assert.deepStrictEqual(reveal("mcp:s1:env"), { ok: true, value: "TOKEN=abc" });
+});
+
+check("what cannot be shown refuses identically, whatever the reason", () => {
+  createStore();
   put("wallet:other", "wallet-key", "seed", { revealable: false });
 
   const refusals = new Set<string>();
-  for (const id of ["agent:a1:apiKey", "wallet:other", "nothing-at-all"]) {
+  for (const id of ["wallet:other", "nothing-at-all"]) {
     const result = reveal(id);
     assert.strictEqual(result.ok, false, `${id} was revealed`);
     refusals.add((result as { reason: string }).reason);
