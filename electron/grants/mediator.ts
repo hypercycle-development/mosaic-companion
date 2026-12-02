@@ -95,11 +95,22 @@ function boundaries(): Boundaries {
   ];
   const carveOuts: string[] = [];
 
+  // Resolved as well as written. Every request is compared after
+  // `realpathSync.native`, so a credential directory that is itself a link —
+  // one pointing into a dotfiles repository is the common case — would be
+  // compared against a string it can never equal, and granting that repository
+  // would reach the keys. Both forms are kept: resolving costs one syscall and
+  // keeping the written form is free.
+  const bothForms = (target: string): string[] => {
+    const real = realOrAsWritten(target);
+    return real === target ? [target] : [target, real];
+  };
+
   if (process.platform === "darwin") {
-    denyRoots.push(path.join(home, "Library"));
-    carveOuts.push(path.join(home, "Library", "Mobile Documents", "com~apple~CloudDocs"));
+    denyRoots.push(...bothForms(path.join(home, "Library")));
+    carveOuts.push(...bothForms(path.join(home, "Library", "Mobile Documents", "com~apple~CloudDocs")));
   } else if (process.platform === "win32") {
-    denyRoots.push(path.join(home, "AppData"));
+    denyRoots.push(...bothForms(path.join(home, "AppData")));
   }
   // On Linux the per-user application data lives in dot-directories, which the
   // hidden-entry rule already covers.
@@ -108,7 +119,7 @@ function boundaries(): Boundaries {
     home,
     denyRoots,
     carveOuts,
-    credentialDirs: CREDENTIAL_DIRS.map((dir) => path.join(home, dir)),
+    credentialDirs: CREDENTIAL_DIRS.flatMap((dir) => bothForms(path.join(home, dir))),
   };
   return boundariesCache;
 }
@@ -236,6 +247,14 @@ export function mediate(chain: Holder[], verb: Verb, requested: string): Mediate
   // The grant's own root is checked here rather than in the grant layer,
   // because this is the first point that may touch the filesystem. A root that
   // has moved or been replaced makes the grant inert: refused, never followed.
+  // The root itself, not only the request. A request below a granted home
+  // directory never equals the home directory, so the rule against granting it
+  // would otherwise never bite on a grant written by hand. A legitimate grant
+  // cannot fail this: the picker refused these same places before it existed.
+  if (fixedDenyReason(target.path)) {
+    return refuse(holder, verb, real, `grant ${decision.grant.id} names a place that is never granted`);
+  }
+
   let rootStat: fs.Stats;
   try {
     const rootReal = fs.realpathSync.native(target.path);
@@ -252,7 +271,10 @@ export function mediate(chain: Holder[], verb: Verb, requested: string): Mediate
 
   let leafStat: fs.Stats;
   try {
-    leafStat = fs.statSync(real);
+    // lstat, never stat. On Windows `O_NOFOLLOW` does not exist, so a leaf
+    // swapped for a link between resolution and the open would be followed to
+    // wherever it points; seen as a link here, it fails the file test instead.
+    leafStat = fs.lstatSync(real);
   } catch {
     return refuse(holder, verb, real, "it is not there");
   }
@@ -271,12 +293,22 @@ export function mediate(chain: Holder[], verb: Verb, requested: string): Mediate
     }
   }
 
+  // Every component below the root, not only the leaf. The listing already
+  // hides a credential-shaped DIRECTORY, so checking the leaf alone left a file
+  // inside one readable and the two disagreed about the same path.
   const allowNames = decision.allowNames ?? [];
-  const leafName = path.basename(real);
-  if (isCredentialName(leafName) && !allowNames.includes(leafName)) {
-    return refuse(holder, verb, real, "its name is credential-shaped and is not in this grant's allowed names");
+  for (const component of below) {
+    if (isCredentialName(component) && !allowNames.includes(component)) {
+      return refuse(
+        holder,
+        verb,
+        real,
+        "its name is credential-shaped and is not in this grant's allowed names",
+      );
+    }
   }
 
+  const leafName = path.basename(real);
   if (leafStat.isFile() && decision.scope.extensions) {
     // An empty list admits nothing: it is what the intersection of two
     // disjoint allow-lists produces, and reading it as "unrestricted" would

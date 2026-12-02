@@ -310,7 +310,10 @@ function createWindow(urlToLoad: string | null = null): BrowserWindow {
     closeTurnsForSender(rendererId);
     forgetPicksForSender(rendererId);
   });
-  win.webContents.on("did-navigate", () => closeTurnsForSender(rendererId));
+  win.webContents.on("did-navigate", () => {
+    closeTurnsForSender(rendererId);
+    forgetPicksForSender(rendererId);
+  });
 
   // Pushed to addon webviews subscribed to "window:focus-changed".
   win.on('focus', () => broadcastAddonEvent('window:focus-changed', { focused: true }));

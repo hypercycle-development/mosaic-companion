@@ -259,6 +259,44 @@ check("the picker's folder can be granted, and to several holders at once", asyn
   assert.strictEqual(listGrants().length, 3);
 });
 
+check("a pick is spent on use, not good for the rest of the session", async () => {
+  // Otherwise a folder chosen once for one grant could be granted to anyone,
+  // any time later in that window, with no picker ever shown again.
+  const docs = dirIn(home, "docs");
+  setOpenDialogResult({ canceled: false, filePaths: [docs] });
+  await invokeIpcWithEvent("grants:pick-folder", fromMainFrame());
+
+  const first = (await invokeIpcWithEvent("grants:create", fromMainFrame(), docs, [
+    { type: "agent", id: "agent-1" },
+  ])) as { success: boolean };
+  assert.strictEqual(first.success, true);
+
+  const second = (await invokeIpcWithEvent("grants:create", fromMainFrame(), docs, [
+    { type: "agent", id: "agent-2" },
+  ])) as { success: boolean; error?: string };
+  assert.strictEqual(second.success, false, "a second grant needs a second pick");
+  assert.strictEqual(listGrants().length, 1);
+});
+
+check("a folder swapped for a link after the pick is refused at the grant", async () => {
+  // The deny check happened at pick time against what was there then, and
+  // addGrant resolves afresh — so without a re-check the grant would be
+  // written against wherever the link now points.
+  const docs = dirIn(home, "docs");
+  const elsewhere = dirIn(home, "pictures");
+  setOpenDialogResult({ canceled: false, filePaths: [docs] });
+  await invokeIpcWithEvent("grants:pick-folder", fromMainFrame());
+
+  fs.rmSync(docs, { recursive: true, force: true });
+  fs.symlinkSync(elsewhere, docs);
+
+  const result = (await invokeIpcWithEvent("grants:create", fromMainFrame(), docs, [
+    { type: "agent", id: "agent-1" },
+  ])) as { success: boolean };
+  assert.strictEqual(result.success, false);
+  assert.strictEqual(listGrants().length, 0, "nothing was granted on the folder it now points at");
+});
+
 check("the picker refuses a denied folder by naming the rule", async () => {
   setOpenDialogResult({ canceled: false, filePaths: [home] });
   const refusedHome = (await invokeIpcWithEvent("grants:pick-folder", fromMainFrame())) as { refused?: string };

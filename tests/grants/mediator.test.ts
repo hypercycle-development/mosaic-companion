@@ -215,6 +215,47 @@ check("a credential directory is refused through every door", () => {
   assert.ok(fixedDenyReason(path.join(ssh, "id_rsa"))!.includes(".ssh"));
 });
 
+check("a credential directory that is itself a link is still refused", () => {
+  // The common dotfile-manager layout: the real directory lives in a
+  // repository and the usual name is a link to it. Every request is compared
+  // after resolution, so a deny root held only as written would never match.
+  const dotfiles = dirIn(home, "dotfiles");
+  const realSsh = dirIn(dotfiles, "ssh");
+  fileIn(realSsh, "config", "Host github.com");
+  fileIn(realSsh, "work", "a key with no telltale name");
+  fs.symlinkSync(realSsh, path.join(home, ".ssh"));
+
+  // The user grants the repository, which the picker allows: it is neither
+  // hidden nor denied.
+  grant(dotfiles);
+  assert.strictEqual(readFile([agent], path.join(realSsh, "config")), null);
+  assert.strictEqual(readFile([agent], path.join(realSsh, "work")), null);
+  assert.strictEqual(listFolder([agent], realSsh), null);
+  assert.ok(fixedDenyReason(path.join(realSsh, "work")));
+});
+
+check("a grant naming the home directory itself reaches nothing", () => {
+  // A request below home never equals home, so the rule against granting it
+  // has to be applied to the grant's own root or it never bites.
+  const docs = dirIn(home, "docs");
+  fileIn(docs, "notes.md", "mine");
+  writeRawGrant(home);
+  assert.strictEqual(readFile([agent], path.join(docs, "notes.md")), null);
+  assert.strictEqual(listFolder([agent], docs), null);
+});
+
+check("a credential-shaped folder hides its contents, not just itself", () => {
+  // The listing already hid the directory; checking only the leaf left a file
+  // inside it readable, so the two disagreed about the same path.
+  const docs = dirIn(home, "docs");
+  const inside = dirIn(docs, "secrets.d");
+  fileIn(inside, "notes.txt", "not actually a secret, but in a folder named like one");
+  grant(docs);
+  assert.deepStrictEqual(names(listFolder([agent], docs)), []);
+  assert.strictEqual(readFile([agent], path.join(inside, "notes.txt")), null);
+  assert.strictEqual(listFolder([agent], inside), null);
+});
+
 if (process.platform === "darwin") {
   check("the application-data tree is refused, and iCloud Drive inside it is not", () => {
     const library = dirIn(home, "Library", "Application Support", "SomeApp");

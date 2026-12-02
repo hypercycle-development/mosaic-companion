@@ -121,7 +121,9 @@ async function readFileTool(args: Record<string, unknown>, context?: ExecutionCo
     success: true,
     data: {
       path: requested,
-      name: path.basename(decision.real),
+      // The requested name, not the resolved one: a listing deliberately
+      // withholds where a link points, and this would hand it back.
+      name: path.basename(requested),
       bytes: bytes.length,
       content: bytes.toString("utf8"),
     },

@@ -218,10 +218,28 @@ export function registerGrantsIpc(getMainWindow: () => BrowserWindow | null): vo
   ipcMain.handle("grants:create", (event, folder: unknown, holders: unknown) => {
     if (!guard(event)) return { success: false, error: "Not available here" };
     if (typeof folder !== "string") return { success: false, error: "A folder is required" };
-    if (!pickedBySender.get(event.sender.id)?.has(folder)) {
+    const picked = pickedBySender.get(event.sender.id);
+    if (!picked?.has(folder)) {
       // Not an error the user caused: it is the rule that main grants only what
       // main's own picker returned.
       return { success: false, error: "That folder was not chosen in this window" };
+    }
+    // Spent on use. A pick is permission for the grant the user was making,
+    // not standing permission for the life of the window — otherwise a folder
+    // chosen once could be granted to anyone, later, with no picker shown.
+    picked.delete(folder);
+
+    // Checked again here rather than trusted from pick time. What is at that
+    // path can have changed since, and `addGrant` resolves the path afresh, so
+    // without this a folder replaced by a link would be granted as its target.
+    const refused = folderGrantRefusal(folder);
+    if (refused) return { success: false, error: refused };
+    try {
+      if (fs.realpathSync.native(folder) !== folder) {
+        return { success: false, error: "That folder is not the one that was chosen" };
+      }
+    } catch {
+      return { success: false, error: "That folder is no longer there" };
     }
     if (!Array.isArray(holders) || holders.length === 0) {
       return { success: false, error: "At least one holder is required" };
