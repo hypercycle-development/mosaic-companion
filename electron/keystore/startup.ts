@@ -22,7 +22,7 @@ import {
   status,
   unlock,
 } from "./store";
-import { migrateSecrets, type MigrationReport } from "./migrate";
+import { envWorthProtecting, migrateSecrets, type MigrationReport } from "./migrate";
 import { pluginManagerInstance } from "../integrations/mcp/plugin";
 
 export interface StartupReport {
@@ -61,7 +61,7 @@ function hasSecretsToMove(): boolean {
         (plugin) =>
           unmigrated(plugin.apiKey) ||
           (plugin.env !== undefined && plugin.env !== null && !isStoreReference(plugin.env) &&
-            Object.keys(plugin.env as Record<string, unknown>).length > 0),
+            envWorthProtecting(plugin.env as Record<string, unknown>)),
       );
   } catch (error) {
     console.error(`[keystore] could not check the MCP plugins for secrets to move: ${getErrorMessage(error)}`);

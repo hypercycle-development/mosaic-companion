@@ -364,6 +364,46 @@ check("a key that already moved does not stop the map moving after it", () => {
   });
 });
 
+check("a map holding only MosAIc's own plumbing is left alone", () => {
+  createStore();
+  seedPlugins([
+    {
+      id: "p1",
+      name: "Node tools",
+      transport: "stdio",
+      command: "node",
+      env: { ELECTRON_RUN_AS_NODE: "1", NM_CHAIN_ID: "1" },
+    },
+  ]);
+  const report = migrateMcpSecrets();
+  assert.strictEqual(report.moved, 0, "nothing of the user's is in there");
+  assert.deepStrictEqual(
+    pluginOnDisk("p1").env,
+    { ELECTRON_RUN_AS_NODE: "1", NM_CHAIN_ID: "1" },
+    "and the map stays a map, rather than becoming a reference",
+  );
+});
+
+check("one name we do not know takes the whole map with it", () => {
+  createStore();
+  seedPlugins([
+    {
+      id: "p1",
+      name: "Node tools",
+      transport: "stdio",
+      command: "node",
+      env: { ELECTRON_RUN_AS_NODE: "1", WALLET_PRIVATE_KEY: "0xdeadbeef" },
+    },
+  ]);
+  const report = migrateMcpSecrets();
+  assert.strictEqual(report.moved, 1);
+  assert.ok(isStoreReference(pluginOnDisk("p1").env), "the map left the file");
+  assert.deepStrictEqual(get(mcpEnvId("p1")), {
+    ok: true,
+    value: encodeEnvEntry({ ELECTRON_RUN_AS_NODE: "1", WALLET_PRIVATE_KEY: "0xdeadbeef" }),
+  });
+});
+
 check("both passes run together and report separately", () => {
   createStore();
   seedAgents([{ id: "a1", name: "One", apiKey: "sk-first" }]);

@@ -135,6 +135,38 @@ export function mcpEnvId(pluginId: string): string {
 }
 
 /**
+ * Environment variables MosAIc puts in an MCP server's map itself. The
+ * node-tools adapter writes these on every launch, and not one of them is a
+ * secret: a flag, a chain id, an endpoint.
+ *
+ * WALLET_PRIVATE_KEY IS DELIBERATELY ABSENT. The same adapter puts that in the
+ * same map, and it is the most sensitive thing in the profile — so this list
+ * is of names we are sure about, and anything else, including anything a
+ * future field adds, counts as worth protecting.
+ */
+const OWN_PLUMBING = new Set([
+  "ELECTRON_RUN_AS_NODE",
+  "NM_CHAIN_ID",
+  "NM_RPC_URL",
+  "NM_CURRENCY_TYPE",
+  "NM_TX_DRIVER",
+]);
+
+/**
+ * Is there anything in this map that is not ours?
+ *
+ * Measured 2026-12-03: a brand-new profile already has one MCP server, which
+ * MosAIc registers for node tools, carrying `ELECTRON_RUN_AS_NODE: "1"` and a
+ * chain id. Counting a non-empty map as a secret therefore made EVERY fresh
+ * profile one with something to protect — a store created out of nothing on
+ * macOS, and on Linux a passphrase asked of a user who has added no secret at
+ * all. The bias stays where it was: unknown means protect.
+ */
+export function envWorthProtecting(env: Record<string, unknown>): boolean {
+  return Object.keys(env).some((name) => !OWN_PLUMBING.has(name));
+}
+
+/**
  * Move MCP server secrets into the store: the API key, and the whole `env` map
  * as one JSON entry.
  *
@@ -181,7 +213,7 @@ export function migrateMcpSecrets(): MigrationReport {
       // no map in it to move. Neither is overwritten.
       if (isStoreReference(plugin.env)) report.alreadyDone += 1;
       else report.unreadable.push(`${plugin.id}:env`);
-    } else if (plugin.env && Object.keys(plugin.env).length > 0) {
+    } else if (plugin.env && envWorthProtecting(plugin.env)) {
       const id = mcpEnvId(plugin.id);
       if (store(id, encodeEnvEntry(plugin.env))) references.env = referenceFor(id);
       else report.failed.push(`${plugin.id}:env`);
