@@ -128,34 +128,46 @@ const GrantRowView: React.FC<{
   const limits = limitWords(row.limits);
 
   return (
-    <div className="flex items-start gap-3 px-3 py-2.5 rounded-lg border border-gray-800 bg-gray-900/40">
+    <div className="flex items-start gap-3 px-3 py-1.5 rounded-lg border border-gray-800 bg-gray-900/40">
       <div className="flex-1 min-w-0 space-y-1">
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="px-1.5 py-0.5 text-[10px] uppercase tracking-wide rounded bg-gray-800 text-gray-300">
+        {/* One line in the ordinary case. A grant with nothing unusual about it
+            is a row to scan past, not to read, so the second line is spent only
+            on what is NOT the default: limits that exist, nesting, inertness.
+            "No added limits" said nothing and cost a line on every row. */}
+        <div className="flex items-baseline gap-2 min-w-0">
+          <span className="shrink-0 px-1.5 py-0.5 text-[10px] uppercase tracking-wide rounded bg-gray-800 text-gray-300">
             {row.verb}
           </span>
-          {showHolder && <span className="text-sm text-gray-200">{holderName}</span>}
+          {showHolder && <span className="shrink-0 text-sm text-gray-200">{holderName}</span>}
           {/* The full path is the hover: long paths neither wrap nor lose which
-              folder they name. */}
-          <span className="text-sm font-mono text-gray-300 truncate" title={row.path}>
-            {row.shortPath}
+              folder they name. Drawn rather than left to the `title`
+              attribute — the native tooltip did not appear here at all
+              (reported 2026-12-03), and a path the user cannot read is the one
+              thing this row exists to show. `title` stays as the fallback for
+              anyone reading it through assistive technology. */}
+          <span className="group/path relative flex-1 min-w-0" title={row.path}>
+            <span className="block text-sm font-mono text-gray-300 truncate">{row.shortPath}</span>
+            <span className="pointer-events-none absolute left-0 top-full z-20 mt-1 hidden whitespace-pre rounded border border-gray-700 bg-gray-950 px-2 py-1 text-xs font-mono text-gray-200 shadow-lg group-hover/path:block">
+              {row.path}
+            </span>
           </span>
           {row.targetKind === "file" && (
-            <span className="text-[10px] text-gray-500 uppercase tracking-wide">one file</span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-3 flex-wrap text-xs text-gray-500">
-          <span title={row.grantedAt}>Granted {formatDate(row.grantedAt)}</span>
-          <span>{limits.length === 0 ? "No added limits" : limits.join(" · ")}</span>
-          {row.nesting.contains > 0 && (
-            // "narrower" was wrong: the count is of grants inside this one
-            // whatever their scope, and a contained grant may well be wider.
-            <span>
-              Contains {row.nesting.contains} other grant{row.nesting.contains === 1 ? "" : "s"}
+            <span className="shrink-0 text-[10px] text-gray-500 uppercase tracking-wide">
+              one file
             </span>
           )}
-          {row.nesting.inside && !row.nesting.narrowsParent && <span>Inside a wider grant</span>}
+          <span className="shrink-0 flex items-baseline gap-2 text-xs text-gray-500">
+            {limits.length > 0 && <span className="text-gray-400">{limits.join(" · ")}</span>}
+            {row.nesting.contains > 0 && (
+              // "narrower" was wrong: the count is of grants inside this one
+              // whatever their scope, and a contained grant may well be wider.
+              <span>
+                Contains {row.nesting.contains} other grant{row.nesting.contains === 1 ? "" : "s"}
+              </span>
+            )}
+            {row.nesting.inside && !row.nesting.narrowsParent && <span>Inside a wider grant</span>}
+            <span title={row.grantedAt}>{formatDate(row.grantedAt)}</span>
+          </span>
         </div>
 
         {row.inert && (

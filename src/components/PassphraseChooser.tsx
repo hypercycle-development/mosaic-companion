@@ -36,6 +36,20 @@ interface Props {
   consequence: string;
 }
 
+/**
+ * What can honestly be said at this strength.
+ *
+ * The sentence used to be fixed, so the floor made the same absolute promise
+ * as the top — "not guessable by anyone, at any price" at 44 bits as well as
+ * at 66. Found in a live run 2026-12-03. The claim now moves with the number
+ * beside it, and only the default and above keep the absolute form.
+ */
+function strengthWords(bits: number): string {
+  if (bits >= 66) return "not guessable by anyone, at any price";
+  if (bits >= 55) return "far beyond anyone who takes a copy of this file";
+  return "the weakest offered here — enough against a stolen copy, and a word or two more is better";
+}
+
 export const PassphraseChooser: React.FC<Props> = ({ onReady, consequence }) => {
   const [kind, setKind] = useState<Kind>("words");
   const [count, setCount] = useState(6);
@@ -54,7 +68,13 @@ export const PassphraseChooser: React.FC<Props> = ({ onReady, consequence }) => 
       try {
         const answer = await window.electronAPI?.keystore?.suggest(nextKind, nextCount);
         if (answer?.ok === true && answer.suggestion) {
-          setSuggestion(answer.suggestion as Suggestion);
+          const drawn = answer.suggestion as Suggestion;
+          setSuggestion(drawn);
+          // Take the count back from the generator, which clamps it. Keeping a
+          // local one meant pressing Fewer past the floor moved a number
+          // nothing could see, and the next press appeared to do nothing. The
+          // bounds live in one place and this is how they reach here.
+          setCount(drawn.count);
           setProblem(null);
         } else {
           setProblem(answer?.reason ?? "Could not generate one here.");
@@ -139,7 +159,7 @@ export const PassphraseChooser: React.FC<Props> = ({ onReady, consequence }) => 
       </div>
 
       <p className="text-[11px] text-gray-600">
-        About {suggestion?.bits ?? 0} bits — not guessable by anyone, at any price. Not a wallet
+        About {suggestion?.bits ?? 0} bits — {strengthWords(suggestion?.bits ?? 0)}. Not a wallet
         recovery phrase: it opens your stored keys and nothing else.
       </p>
 

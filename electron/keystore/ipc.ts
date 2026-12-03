@@ -41,6 +41,8 @@ import {
 import { suggestPassphrase, type SuggestionKind } from "./generate";
 import { migrateSecrets } from "./migrate";
 import { createProtectedStore, needsPassphraseToStart } from "./startup";
+import { readAgentsStored } from "../agents";
+import { pluginManagerInstance } from "../integrations/mcp/plugin";
 
 function isMainFrameOfMainWindow(event: IpcMainInvokeEvent, mainWindow: BrowserWindow | null): boolean {
   if (!mainWindow || mainWindow.isDestroyed()) return false;
@@ -71,19 +73,59 @@ export interface KeystoreState {
   hasPassphrase: boolean;
   /** Ids only — what a backup would contain, and what is locked away. */
   entries: string[];
+  /**
+   * Entry id -> the name of whatever it belongs to, where that is still known.
+   *
+   * The ids carry an agent or plugin id, which is what the store is keyed on
+   * and has to stay. But a list of `Agent 3f2a…` tells the user nothing about
+   * which agent it is, so the name is resolved here, where both registers are
+   * already in hand. ABSENT IS NORMAL: a secret outlives the agent it belonged
+   * to, and the panel falls back to the id rather than hiding the entry — an
+   * orphaned secret is exactly the one worth seeing.
+   */
+  entryNames: Record<string, string>;
   /** Present only when nothing here can open the store. */
   unopenable?: ReturnType<typeof unopenableReason>;
 }
 
+/**
+ * Names for the entry ids, best effort. Either register failing costs only its
+ * own names — the keys list is still correct without them, and a panel that
+ * threw here would show nothing at all.
+ */
+function namesForEntries(entries: string[]): Record<string, string> {
+  const owners = new Map<string, string>();
+  try {
+    for (const agent of readAgentsStored()) owners.set(`agent:${agent.id}`, agent.name);
+  } catch {
+    /* no agent names this time */
+  }
+  try {
+    for (const plugin of pluginManagerInstance().list()) owners.set(`mcp:${plugin.id}`, plugin.name);
+  } catch {
+    /* no server names this time */
+  }
+
+  const named: Record<string, string> = {};
+  for (const id of entries) {
+    const [kind, owner] = id.split(":");
+    const name = owners.get(`${kind}:${owner}`);
+    if (name) named[id] = name;
+  }
+  return named;
+}
+
 export function keystoreState(): KeystoreState {
   const current = status();
+  const entries = listEntryIds();
   return {
     status: current,
     exposed: isExposed(),
     needsPassphrase: needsPassphraseToStart(),
     silentUnlockFailed: silentUnlockHasFailed(),
     hasPassphrase: hasPassphraseWrap(),
-    entries: listEntryIds(),
+    entries,
+    entryNames: namesForEntries(entries),
     ...(current === "unopenable" ? { unopenable: unopenableReason() } : {}),
   };
 }

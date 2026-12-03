@@ -12,14 +12,23 @@
  * The store's wrap is scrypt at N=131072, r=8 — about 128 MB and a tenth of a
  * second per guess — so the only question is how many guesses the space holds:
  *
- *   six words   66 bits   2048^6
- *   seven words 77 bits
- *   twelve chars ~70 bits  57^12
+ *   six words    66 bits   2048^6    the default
+ *   seven words  77 bits
+ *   twelve chars ~70 bits  57^12     the other default
+ *   four words   44 bits   2048^4    the floor
+ *   eight chars  ~46 bits  57^8      the floor
  *
  * For comparison, the eight-character minimum this replaces admitted roughly 30
  * bits of human-chosen password, which that KDF turns into weeks rather than
- * eons. Any of the above is beyond reach at any price; the choice between them
- * is about what a person will actually write down, not about strength.
+ * eons. The defaults are beyond reach at any price; the choice between them is
+ * about what a person will actually write down, not about strength.
+ *
+ * THE TWO FLOORS HAVE TO SIT IN THE SAME PLACE, which is why they are written
+ * here next to each other. They did not: words bottomed out at 44 bits while
+ * characters could go no lower than 70, so one mode quietly offered a
+ * passphrase 26 bits weaker than the other's weakest — against the rule below
+ * that the two must not drift into offering different strengths. Found in a
+ * live run, 2026-12-03.
  *
  * THE DRAWING IS WHERE THIS GETS GOT WRONG, not the wordlist. Uniform,
  * independent, with replacement, from `crypto.randomInt` — which rejection-samples
@@ -61,7 +70,7 @@ export interface Suggestion {
 }
 
 const WORD_BOUNDS = { min: 4, max: 12, fallback: 6 } as const;
-const CHARACTER_BOUNDS = { min: 12, max: 48, fallback: 16 } as const;
+const CHARACTER_BOUNDS = { min: 8, max: 48, fallback: 16 } as const;
 
 function clamp(count: unknown, bounds: { min: number; max: number; fallback: number }): number {
   if (typeof count !== "number" || !Number.isInteger(count)) return bounds.fallback;

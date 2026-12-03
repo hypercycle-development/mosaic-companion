@@ -30,16 +30,20 @@ interface Readiness {
  * accepted when they were chosen — so parsing one here gives away nothing the
  * file does not.
  */
-function labelFor(id: string): { what: string; whose: string } {
+function labelFor(id: string, names: Record<string, string>): { what: string; whose: string } {
   const [kind, owner, field] = id.split(":");
-  if (kind === "agent") return { what: "API key", whose: `Agent ${owner}` };
+  // The name when the thing still exists, the id when it does not. An entry
+  // whose owner is gone is the one most worth being able to see and remove,
+  // so it keeps its id rather than being hidden or guessed at.
+  const named = names[id];
+  if (kind === "agent") return { what: "API key", whose: named ?? `Agent ${owner}` };
   if (kind === "mcp") {
     return {
       what: field === "env" ? "Environment" : "API key",
-      whose: `MCP server ${owner}`,
+      whose: named ?? `MCP server ${owner}`,
     };
   }
-  if (kind === "wallet") return { what: "Wallet key", whose: owner ?? "" };
+  if (kind === "wallet") return { what: "Wallet key", whose: named ?? owner ?? "" };
   return { what: id, whose: "" };
 }
 
@@ -154,7 +158,7 @@ export const KeystorePanel: React.FC = () => {
       ) : (
         <ul className="space-y-1">
           {state.entries.map((id) => {
-            const { what, whose } = labelFor(id);
+            const { what, whose } = labelFor(id, state.entryNames ?? {});
             const value = shown[id];
             return (
               <li
