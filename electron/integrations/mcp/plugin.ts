@@ -17,6 +17,7 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { isStoreReference, resolveReference } from "../../keystore/reference";
+import { writeFileAtomic } from "../../utils/atomicWrite";
 
 // =============================================================================
 // Types
@@ -168,7 +169,13 @@ export class MCPPluginManager {
     try {
       // Always ensure we write an array
       const data = Array.isArray(this.plugins) ? this.plugins : [];
-      fs.writeFileSync(this.filePath, JSON.stringify(data, null, 2), "utf8");
+      // Owner-only, like the agents file beside it — this holds the same class
+      // of thing: a server's API key, and for a profile with a wallet the key
+      // the node-tools adapter hands its child process. Measured 2026-12-03:
+      // this file was world-readable while `ai-agents.json` was not. Atomic,
+      // so a file already created 0644 is tightened on the next write instead
+      // of keeping the mode it was born with.
+      writeFileAtomic(this.filePath, JSON.stringify(data, null, 2));
       return true;
     } catch (e) {
       console.error("[MCPPlugins] Failed to save:", e);
