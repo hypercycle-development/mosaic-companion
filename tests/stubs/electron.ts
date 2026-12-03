@@ -142,9 +142,15 @@ export type RequestHandler = (
   wc: WebContentsStub | null,
   permission: string,
   callback: (granted: boolean) => void,
+  details?: { mediaTypes?: Array<"video" | "audio"> },
 ) => void;
 
-export type CheckHandler = (wc: WebContentsStub | null, permission: string) => boolean;
+export type CheckHandler = (
+  wc: WebContentsStub | null,
+  permission: string,
+  origin?: string,
+  details?: { mediaType?: "video" | "audio" },
+) => boolean;
 
 /** Captures the handlers the module under test installs, so a test can call them. */
 export interface SessionStub {
@@ -196,6 +202,52 @@ export function makeWebContents(type: "window" | "webview" = "window"): WebConte
     },
   };
 }
+
+// =============================================================================
+// Inert module stubs
+//
+// `electron/permissions.ts` reaches the addon loader for an addon's granted
+// permissions and its manifest name, and the loader in turn pulls the addon
+// protocol module. esbuild bundles that whole graph, so every named import
+// along it has to exist here or the bundle will not build. None of these is
+// exercised by the permission tests — the addon branch is not reached — so
+// they only have to be present and harmless.
+// =============================================================================
+
+export const ipcMain = {
+  handle(_channel: string, _listener: (...args: any[]) => any): void {},
+  on(_channel: string, _listener: (...args: any[]) => any): void {},
+  removeHandler(_channel: string): void {},
+};
+
+export const protocol = {
+  handle(_scheme: string, _handler: (...args: any[]) => any): void {},
+  registerSchemesAsPrivileged(_schemes: unknown[]): void {},
+};
+
+export const net = {
+  fetch(_input: unknown, _init?: unknown): Promise<never> {
+    throw new Error("stub net.fetch: not available in tests");
+  },
+};
+
+export const dialog = {
+  showMessageBox(_options: unknown): Promise<{ response: number }> {
+    throw new Error("stub dialog.showMessageBox: not available in tests");
+  },
+};
+
+export const systemPreferences = {
+  askForMediaAccess(_device: string): Promise<boolean> {
+    throw new Error("stub systemPreferences.askForMediaAccess: not available in tests");
+  },
+};
+
+export const BrowserWindow = {
+  getAllWindows(): unknown[] {
+    return [];
+  },
+};
 
 /** Restore every default. Call between tests, alongside `resetUserData`. */
 export function resetSafeStorage(): void {

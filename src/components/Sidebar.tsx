@@ -90,6 +90,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
   // listTabs() already excludes anything not currently live.
   const [addonTabs, setAddonTabs] = useState<AddonTabInfo[]>([]);
 
+  // Addon URLs whose page was granted camera/microphone — same signal as the
+  // tab-strip dot, pushed by the main-process permission handler.
+  const [mediaAccessUrls, setMediaAccessUrls] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    return window.electronAPI?.addons?.onMediaAccess?.(({ addonId, active }) => {
+      setMediaAccessUrls((prev) => {
+        const next = new Set(prev);
+        if (active) next.add(`${ADDON_URL_PREFIX}${addonId}`);
+        else next.delete(`${ADDON_URL_PREFIX}${addonId}`);
+        return next;
+      });
+    });
+  }, []);
+
   // Node detail panel state — when set, the NodeDetailPanel slides in
   const [selectedNodeLicense, setSelectedNodeLicense] = useState<string | null>(null);
 
@@ -398,6 +412,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <span className="text-sm font-medium tracking-wide">
                   {item.label}
                 </span>
+                {mediaAccessUrls.has(item.url) && (
+                  <span
+                    className="ml-2 w-2 h-2 rounded-full bg-red-500"
+                    title="Has camera or microphone access"
+                  />
+                )}
                 {isActive && (
                   <div
                     className="absolute right-2 w-1.5 h-1.5 rounded-full"
