@@ -71,6 +71,7 @@ import { grantBucket, declineBucket, revokeBucket, findBucketGrant } from "./add
 import { installWebviewAttachGuards, ADDON_PRELOAD_PATH, broadcastAddonEvent } from "./addons/webviews";
 import { ADDON_SCHEME_PRIVILEGE, registerAddonProtocolHandler } from "./addons/protocol";
 import { registerAddonApi } from "./addons/api/index";
+import { installPermissionPolicy, registerAppWindow } from "./permissions";
 import { broadcastThemeToAddons } from "./addons/theme";
 import {
   fetchCatalogue,
@@ -265,6 +266,9 @@ function createWindow(urlToLoad: string | null = null): BrowserWindow {
     },
   });
 
+  // Our own window: every web permission. Before any load — see permissions.ts.
+  registerAppWindow(win.webContents);
+
   // Load the app
   if (urlToLoad) {
     win.loadURL(urlToLoad);
@@ -356,6 +360,9 @@ protocol.registerSchemesAsPrivileged([
   { scheme: 'mosaic-media', privileges: { bypassCSP: true, supportFetchAPI: true, corsEnabled: true } },
   ADDON_SCHEME_PRIVILEGE,
 ]);
+
+// Deny-by-default web permissions on every session — see permissions.ts.
+installPermissionPolicy();
 
 app.whenReady().then(() => {
   console.log("App is packaged:", app.isPackaged);
@@ -1113,6 +1120,7 @@ ipcMain.handle("web3:open-secure-import-window", async () => {
       sandbox: true,
     },
   });
+  registerAppWindow(win.webContents);
   win.setMenuBarVisibility(false);
   win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(SECURE_IMPORT_HTML));
 });

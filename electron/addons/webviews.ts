@@ -90,7 +90,10 @@ export function broadcastAddonEvent(
  * nothing should ever get the addon (or any) preload by accident.
  */
 export function installWebviewAttachGuards(win: BrowserWindow): void {
-  const pendingAttach: string[] = [];
+  // One entry per webview that will actually attach, addon or not: `null` is
+  // the browser tab. Pushing for addons only would let a non-addon attach
+  // shift an addon's id off the queue if two attaches ever interleave.
+  const pendingAttach: (string | null)[] = [];
 
   win.webContents.on("will-attach-webview", (event, webPreferences, params) => {
     if (params.src?.startsWith(ADDON_PROTOCOL_PREFIX)) {
@@ -106,12 +109,17 @@ export function installWebviewAttachGuards(win: BrowserWindow): void {
       pendingAttach.push(id);
     } else {
       delete webPreferences.preload;
+      pendingAttach.push(null);
     }
   });
 
   win.webContents.on("did-attach-webview", (_event, wc) => {
     const id = pendingAttach.shift();
-    if (!id) return;
+    if (id === undefined) return;
+    if (id === null) {
+      installBrowserTabGuards(wc);
+      return;
+    }
     // The addon webview's `persist:addon:<id>` partition is its own Session
     // object — protocol.handle() on the module-level `protocol` import only
     // ever reaches session.defaultSession, so without this the guest can
@@ -124,5 +132,23 @@ export function installWebviewAttachGuards(win: BrowserWindow): void {
     });
     wc.setWindowOpenHandler(() => ({ action: "deny" }));
     wc.on("destroyed", () => unregisterAddonWebContents(wc.id));
+  });
+}
+
+/**
+ * The browser tab's guest. It carries `allowpopups`, and the renderer's
+ * `new-window` listener that was meant to catch popups has not existed since
+ * Electron 22 — so `window.open` and `target="_blank"` were producing real
+ * BrowserWindows: chromeless, no address bar, and (before `permissions.ts`
+ * keyed trust on identity) holding every web permission.
+ *
+ * Deny the window and navigate the tab instead, which is what the dead
+ * renderer handler intended. `loadURL` goes through the normal navigation
+ * path, so the tab's `did-navigate` listener updates the URL the user sees.
+ */
+function installBrowserTabGuards(wc: WebContents): void {
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) wc.loadURL(url);
+    return { action: "deny" };
   });
 }
