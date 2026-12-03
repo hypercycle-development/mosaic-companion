@@ -1,6 +1,8 @@
-import { ipcMain, dialog, BrowserWindow, IpcMainInvokeEvent } from "electron";
+import { app, ipcMain, dialog, BrowserWindow, IpcMainInvokeEvent } from "electron";
 import fs from "fs";
 import path from "path";
+import { getIdeAccess, setIdeAccess } from "../../settings";
+import { ideRefusal } from "./boundary";
 
 export interface DirEntry {
   name: string;
@@ -21,8 +23,78 @@ const BINARY_EXTENSIONS = new Set([
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 MB
 
+/**
+ * Which arguments of each channel are paths.
+ *
+ * Declared rather than inferred, because `write-file` takes a path and then a
+ * file's contents, and treating every string as a path would resolve a
+ * document against the filesystem. Any channel added here without an entry
+ * refuses outright — the failure of omission should be a closed door rather
+ * than an open one.
+ */
+const PATH_ARGUMENTS: Record<string, number[]> = {
+  "ide:fs:read-dir": [0],
+  "ide:fs:read-file": [0],
+  "ide:fs:write-file": [0],
+  "ide:fs:create-file": [0],
+  "ide:fs:create-dir": [0],
+  "ide:fs:delete": [0],
+  "ide:fs:rename": [0, 1],
+  "ide:fs:stat": [0],
+  "ide:fs:open-folder": [],
+};
+
+/**
+ * Register a handler with the boundary in front of it.
+ *
+ * One place, rather than a check inside each of the nine: a guard that has to
+ * be remembered per handler is a guard that is eventually forgotten, and the
+ * handler it is forgotten in is indistinguishable from the others until
+ * somebody looks.
+ */
+function guarded(
+  channel: string,
+  handler: (event: IpcMainInvokeEvent, ...args: never[]) => unknown,
+): void {
+  ipcMain.handle(channel, async (event: IpcMainInvokeEvent, ...args: unknown[]) => {
+    const positions = PATH_ARGUMENTS[channel];
+    if (!positions) return { success: false, error: "That operation is not available." };
+
+    const level = getIdeAccess();
+    for (const position of positions) {
+      const requested = args[position];
+      if (typeof requested !== "string" || requested.length === 0) {
+        return { success: false, error: "A path is required." };
+      }
+      const refused = ideRefusal(requested, level);
+      if (refused) {
+        // Said plainly, unlike the mediator's one fixed sentence: this answers
+        // the person who typed the path, who knows what is there already and
+        // needs to know which rule stopped them and what changes it.
+        return {
+          success: false,
+          error: `The editor cannot open that: ${refused}. Change what the editor may reach in Configuration.`,
+        };
+      }
+    }
+    return (handler as (event: IpcMainInvokeEvent, ...rest: unknown[]) => unknown)(event, ...args);
+  });
+}
+
 export function registerFilesystemHandlers(): void {
-  ipcMain.handle(
+  ipcMain.handle("ide:access:get", () => ({
+    level: getIdeAccess(),
+    // Whether the operating system has assistive technology running. It
+    // changes what lowering this costs: a screen reader reads what the editor
+    // shows, so opening a credential file sends it somewhere the app has no
+    // say over. Reported, never used to refuse — that would be deciding for
+    // the user on the basis of how they use their computer.
+    assistiveTechnology: app.isAccessibilitySupportEnabled(),
+  }));
+
+  ipcMain.handle("ide:access:set", (_e: IpcMainInvokeEvent, level: unknown) => setIdeAccess(level));
+
+  guarded(
     "ide:fs:read-dir",
     async (_e: IpcMainInvokeEvent, dirPath: string): Promise<{ success: boolean; entries?: DirEntry[]; error?: string }> => {
       try {
@@ -55,7 +127,7 @@ export function registerFilesystemHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  guarded(
     "ide:fs:read-file",
     async (_e: IpcMainInvokeEvent, filePath: string): Promise<{ success: boolean; content?: string; isBinary?: boolean; error?: string }> => {
       try {
@@ -75,7 +147,7 @@ export function registerFilesystemHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  guarded(
     "ide:fs:write-file",
     async (_e: IpcMainInvokeEvent, filePath: string, content: string): Promise<{ success: boolean; error?: string }> => {
       try {
@@ -87,7 +159,7 @@ export function registerFilesystemHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  guarded(
     "ide:fs:create-file",
     async (_e: IpcMainInvokeEvent, filePath: string, content?: string): Promise<{ success: boolean; error?: string }> => {
       try {
@@ -103,7 +175,7 @@ export function registerFilesystemHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  guarded(
     "ide:fs:create-dir",
     async (_e: IpcMainInvokeEvent, dirPath: string): Promise<{ success: boolean; error?: string }> => {
       try {
@@ -115,7 +187,7 @@ export function registerFilesystemHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  guarded(
     "ide:fs:delete",
     async (_e: IpcMainInvokeEvent, targetPath: string): Promise<{ success: boolean; error?: string }> => {
       try {
@@ -132,7 +204,7 @@ export function registerFilesystemHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  guarded(
     "ide:fs:rename",
     async (_e: IpcMainInvokeEvent, oldPath: string, newPath: string): Promise<{ success: boolean; error?: string }> => {
       try {
@@ -144,7 +216,7 @@ export function registerFilesystemHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  guarded(
     "ide:fs:stat",
     async (_e: IpcMainInvokeEvent, targetPath: string): Promise<{ success: boolean; stat?: { size: number; isDirectory: boolean; isFile: boolean; modifiedMs: number }; error?: string }> => {
       try {
@@ -164,7 +236,7 @@ export function registerFilesystemHandlers(): void {
     },
   );
 
-  ipcMain.handle(
+  guarded(
     "ide:fs:open-folder",
     async (): Promise<{ success: boolean; path?: string; error?: string }> => {
       const wins = BrowserWindow.getAllWindows();
@@ -175,7 +247,19 @@ export function registerFilesystemHandlers(): void {
       if (result.canceled || result.filePaths.length === 0) {
         return { success: false, error: "Cancelled" };
       }
-      return { success: true, path: result.filePaths[0] };
+      // Refused here rather than one call later. Every read would be refused
+      // anyway, but a folder that opens into an empty tree with no reason
+      // given reads as a broken editor; the picker is where the rule can be
+      // named. Same shape as the grants picker.
+      const chosen = result.filePaths[0];
+      const refused = ideRefusal(chosen, getIdeAccess());
+      if (refused) {
+        return {
+          success: false,
+          error: `The editor cannot open that folder: ${refused}. Change what the editor may reach in Configuration.`,
+        };
+      }
+      return { success: true, path: chosen };
     },
   );
 }

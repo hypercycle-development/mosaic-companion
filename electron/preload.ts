@@ -107,6 +107,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
     state: () => ipcRenderer.invoke("secrets:state"),
     /** For a machine that cannot protect a store on its own: make one. */
     create: (passphrase: string) => ipcRenderer.invoke("secrets:create", passphrase),
+    /** A generated passphrase. Call it again for another. */
+    suggest: (kind: "words" | "characters", count?: number) =>
+      ipcRenderer.invoke("secrets:suggest", kind, count),
     /** No argument is the silent keychain attempt; a string is the user's. */
     unlock: (passphrase?: string) => ipcRenderer.invoke("secrets:unlock", passphrase),
     lock: () => ipcRenderer.invoke("secrets:lock"),
@@ -369,6 +372,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
       rename: (oldPath: string, newPath: string) => ipcRenderer.invoke("ide:fs:rename", oldPath, newPath),
       stat: (targetPath: string) => ipcRenderer.invoke("ide:fs:stat", targetPath),
       openFolder: () => ipcRenderer.invoke("ide:fs:open-folder"),
+    },
+    // What the editor is allowed to reach, and the user's say in it. A
+    // default rather than a wall: see electron/integrations/ide/boundary.ts.
+    access: {
+      get: () => ipcRenderer.invoke("ide:access:get"),
+      set: (level: "protected" | "secrets" | "open") => ipcRenderer.invoke("ide:access:set", level),
     },
     pty: {
       create: (cwd: string) => ipcRenderer.invoke("ide:pty:create", cwd),

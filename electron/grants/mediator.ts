@@ -174,10 +174,43 @@ export function fixedDenyReason(realPath: string): string | null {
 }
 
 /**
+ * The reason this path holds something nobody should reach by accident, or
+ * null — the credential half of `fixedDenyReason`, without the half that is
+ * about scope.
+ *
+ * Split out for the IDE, which the user may deliberately point anywhere,
+ * including outside home. "Outside your home folder" is a scope rule and is
+ * theirs to lift; "inside .ssh" is not a scope rule, and stays refused at
+ * every level short of off. One implementation rather than two, because two
+ * copies of a deny list drift and the drift is invisible until it matters.
+ */
+export function secretsDenyReason(realPath: string): string | null {
+  const { denyRoots, carveOuts, credentialDirs } = boundaries();
+
+  for (const dir of credentialDirs) {
+    if (isWithin(dir, realPath)) return `it is inside ${path.basename(dir)}, which holds credentials`;
+  }
+  if (isCredentialName(path.basename(realPath))) {
+    return "its name is one credentials are usually kept under";
+  }
+  for (const root of denyRoots) {
+    if (!isWithin(root, realPath)) continue;
+    if (carveOuts.some((carveOut) => isWithin(carveOut, realPath))) continue;
+    return `it is inside ${path.basename(root)}, which applications and this one keep their own data in`;
+  }
+  return null;
+}
+
+/**
  * Resolve the nearest existing ancestor, then re-attach what does not exist
  * yet, so a path that is about to be created is still compared against a real
- * ancestor rather than a string.
+ * ancestor rather than a string. Exported for the IDE, which refuses on the
+ * same resolved form this does.
  */
+export function resolveNearestExisting(requested: string): string | null {
+  return resolveNearest(requested);
+}
+
 function resolveNearest(requested: string): string | null {
   if (!path.isAbsolute(requested)) return null;
   let existing = requested;

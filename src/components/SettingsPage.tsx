@@ -13,6 +13,7 @@ import { CORE_TABS } from "../tabs/registry";
 import GmailClient from "./GmailClient";
 import { AIAgentsSettings } from "./AIAgentsSettings";
 import { AddonsSettings } from "./AddonsSettings";
+import { IdeAccessSettings } from "./IdeAccessSettings";
 import { useTheme } from "../ThemeProvider";
 import { ThemeKey } from "../themes";
 
@@ -472,6 +473,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </section>
 
         <AddonsSettings sectionRef={addonsSectionRef} />
+
+        {/* What the editor may reach. Beside the add-on permissions rather
+            than inside the IDE, because it is the same question those answer:
+            what, in this app, is allowed to touch the user's files. */}
+        <section
+          id="ide-access"
+          className="bg-gray-900/50 p-6 rounded-xl border border-gray-800 backdrop-blur-sm"
+        >
+          <IdeAccessSettings />
+        </section>
 
         {/* Hypercycle Nodes Section */}
         <section

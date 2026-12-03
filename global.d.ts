@@ -303,6 +303,17 @@ declare global {
           stat: (targetPath: string) => Promise<{ success: boolean; stat?: { size: number; isDirectory: boolean; isFile: boolean; modifiedMs: number }; error?: string }>;
           openFolder: () => Promise<{ success: boolean; path?: string; error?: string }>;
         };
+        /**
+         * What the editor may reach. A default rather than a wall: the user
+         * may lower it, and `assistiveTechnology` is reported so the warning
+         * for doing so can say what it costs on their machine.
+         */
+        access: {
+          get: () => Promise<{ level: "protected" | "secrets" | "open"; assistiveTechnology: boolean }>;
+          set: (
+            level: "protected" | "secrets" | "open",
+          ) => Promise<{ success: boolean; error?: string }>;
+        };
         pty: {
           create: (cwd: string) => Promise<{ success: boolean; id?: string; error?: string }>;
           write: (id: string, data: string) => Promise<{ success: boolean; error?: string }>;
@@ -361,6 +372,18 @@ declare global {
         state: () => Promise<{ ok: boolean; state?: KeystoreState; reason?: string }>;
         /** Creates the store behind a passphrase and migrates what was waiting. */
         create: (passphrase: string) => Promise<{ ok: boolean; state?: KeystoreState; reason?: string }>;
+        /**
+         * A generated passphrase — the only kind the creation paths accept.
+         * Call it again for another; nothing remembers the last one.
+         */
+        suggest: (
+          kind: "words" | "characters",
+          count?: number,
+        ) => Promise<{
+          ok: boolean;
+          suggestion?: { value: string; kind: "words" | "characters"; count: number; bits: number };
+          reason?: string;
+        }>;
         /**
          * No argument attempts the keychain silently; a string is the user's
          * passphrase. `ok: false` with a state means it did not open — there is
