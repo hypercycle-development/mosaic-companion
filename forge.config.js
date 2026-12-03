@@ -128,6 +128,15 @@ export default {
             }
         ],
         appCategoryType: 'public.app-category.utilities',
+        // macOS shows these in the camera and microphone prompts, and again in
+        // System Settings → Privacy & Security. Unset, the packager leaves the
+        // strings it found in Electron's own bundle, and the prompt a user sees
+        // reads "This app needs access to the camera". Written to the app and
+        // helper plists both.
+        usageDescription: {
+            Camera: 'Used by add-ons you allow — for example, to make a video call.',
+            Microphone: 'Used by add-ons you allow — for example, to make a voice or video call.'
+        },
         osxSign: {
             identity: '-'
         }
