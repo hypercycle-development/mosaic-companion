@@ -55,5 +55,13 @@ export function ideRefusal(requested: string, level: IdeAccess): string | null {
   if (!real) return "that path cannot be resolved";
 
   if (level === "secrets") return secretsDenyReason(real);
-  return fixedDenyReason(real);
+
+  // BOTH, and in this order. `fixedDenyReason` is the grant layer's rule and
+  // has no credential-NAME check; `secretsDenyReason` adds one. Applying only
+  // the first made the DEFAULT level laxer than the one below it: `~/.npmrc`,
+  // `~/.netrc` and a stray `.pem` opened at "Your own files" and were refused
+  // at "Anywhere except where secrets live". Found by review 2026-12-02.
+  // Each level must be at least as strict as the one under it, which is what
+  // this expresses — not a cleverness, an invariant.
+  return fixedDenyReason(real) ?? secretsDenyReason(real);
 }

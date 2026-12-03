@@ -78,12 +78,40 @@ check("the middle level lifts the scope rules and keeps the credential ones", ()
   assert.ok(ideRefusal(app.getPath("userData"), "secrets"), "nor our own profile");
 });
 
-check("a file named like a credential is refused by name, wherever it sits", () => {
+check("a file named like a credential is refused by name, at both levels", () => {
+  // The second half of this is the fix for a review finding: the default was
+  // LAXER than the level below it. `fixedDenyReason` — the grant layer's rule
+  // — has no credential-name check, so with only that applied, `~/.npmrc` and
+  // a stray `.pem` opened at "Your own files" and were refused at "Anywhere
+  // except where secrets live". Each level must be at least as strict as the
+  // one under it.
   reset();
   const work = dirIn(home, "work");
-  const key = path.join(work, "id_rsa");
-  fs.writeFileSync(key, "x");
-  assert.ok(ideRefusal(key, "secrets"), "a key is a key wherever someone put it");
+  for (const name of ["id_rsa", ".npmrc", ".netrc", "deploy.pem"]) {
+    const file = path.join(work, name);
+    fs.writeFileSync(file, "x");
+    assert.ok(ideRefusal(file, "secrets"), `${name} at the middle level`);
+    assert.ok(ideRefusal(file, "protected"), `${name} at the default level`);
+  }
+});
+
+check("no level is laxer than the one below it", () => {
+  // The invariant the test above is one instance of. Anything refused at
+  // `secrets` must be refused at `protected`; `open` refuses nothing.
+  reset();
+  const work = dirIn(home, "work");
+  const candidates = [outside, home, dirIn(home, ".ssh"), app.getPath("userData"), work];
+  for (const name of [".npmrc", "config", "id_ed25519"]) {
+    const file = path.join(work, name);
+    fs.writeFileSync(file, "x");
+    candidates.push(file);
+  }
+  for (const candidate of candidates) {
+    if (ideRefusal(candidate, "secrets")) {
+      assert.ok(ideRefusal(candidate, "protected"), `${candidate} is refused below but not above`);
+    }
+    assert.strictEqual(ideRefusal(candidate, "open"), null, candidate);
+  }
 });
 
 check("open is open", () => {

@@ -24,8 +24,10 @@ const LEVELS: { id: Level; label: string; detail: string }[] = [
     id: "protected",
     label: "Your own files",
     detail:
-      "Inside your home folder, and not the folder itself. Credential directories, this app's " +
-      "own data and other applications' data are refused. The same boundary an agent is held to.",
+      "Inside your home folder, and not the folder itself. Credential directories and files, " +
+      "this app's own data and other applications' data are refused. Close to the boundary an " +
+      "agent is held to, but not identical: an agent is also refused hidden files, and an editor " +
+      "that could not open one would not be an editor.",
   },
   {
     id: "secrets",

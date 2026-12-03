@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { toast } from "react-toastify";
 import { FolderOpen, Clock, Code2 } from "lucide-react";
 
 interface WelcomeViewProps {
@@ -16,7 +17,11 @@ export default function WelcomeView({ onOpenFolder }: WelcomeViewProps) {
     const result = await window.electronAPI.ide.fs.openFolder();
     if (result.success && result.path) {
       onOpenFolder(result.path);
+      return;
     }
+    // As in IDEPage: a refusal names the rule and the setting that changes it,
+    // and saying nothing is how a boundary becomes a broken editor.
+    if (result.error && result.error !== "Cancelled") toast.error(result.error);
   };
 
   return (
