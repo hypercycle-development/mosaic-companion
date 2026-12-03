@@ -45,8 +45,11 @@ const DEVICE = { video: "camera", audio: "microphone" } as const;
 /** `<addonId>:<mediaType>` pairs the user allowed since launch. */
 const allowedThisLaunch = new Set<string>();
 
-/** webContents ids whose tab currently shows the media indicator. */
+/** webContents ids whose page currently holds a capture grant. */
 const indicated = new Set<number>();
+
+/** How many of an addon's pages hold one, so the last to finish clears the mark. */
+const capturing = new Map<string, number>();
 
 /**
  * Record a window as the app's own, granting it every web permission. Call on
@@ -63,6 +66,40 @@ export function registerAppWindow(webContents: WebContents): void {
 /** `null` arrives for checks with no associated frame (a service worker). */
 export function isAppWindow(wc: WebContents | null): boolean {
   return !!wc && appWindows.has(wc.id);
+}
+
+/**
+ * Is the add-on's own page asking, rather than something it has embedded?
+ *
+ * The handlers are told which webContents asked, and an iframe inside an
+ * add-on's page shares it. So without this, an add-on granted the camera could
+ * embed a remote page, let that page call `getUserMedia`, and the user would be
+ * asked — under the ADD-ON'S NAME — to give the camera to a third party.
+ * Nothing stops an add-on loading a remote frame: its session has no
+ * Content-Security-Policy and no request filter, and the navigation guard
+ * covers the top frame only.
+ *
+ * A granted add-on can of course capture and relay the stream itself, so this
+ * does not change what a cooperating add-on can achieve. What it fixes is the
+ * consent being collected on a name that is not the one that gets the camera,
+ * and an injection flaw in an add-on's page turning into capture by whatever
+ * origin was injected. Found by review 2026-12-02.
+ */
+function asksForItself(addonId: string, details: unknown): boolean {
+  const asked = details as { isMainFrame?: boolean; requestingUrl?: string } | undefined;
+  // A main-frame request is the add-on's own document, which the attach-time
+  // host check already pinned to `mosaic-addon://<id>/`.
+  if (asked?.isMainFrame === true) return true;
+  // Otherwise the frame has to be the add-on's own origin. Parsed rather than
+  // prefix-matched: `mosaic-addon://evil-id.example` starts with the right
+  // characters and is not the right host.
+  if (typeof asked?.requestingUrl !== "string") return false;
+  try {
+    const url = new URL(asked.requestingUrl);
+    return url.protocol === "mosaic-addon:" && url.hostname === addonId;
+  } catch {
+    return false;
+  }
 }
 
 async function requestAddonMedia(
@@ -94,20 +131,55 @@ async function requestAddonMedia(
   return true;
 }
 
-/** Marks the addon's tab until its page navigates or closes. Errs towards showing. */
+/**
+ * Marks the addon's tab until its page navigates or closes. Errs towards
+ * showing.
+ *
+ * COUNTED PER ADD-ON, NOT PER PAGE, and that is the fix rather than the
+ * shortcut. The mark is addressed by `addonId`, because that is what a tab in
+ * the renderer knows itself by — but one add-on can have two live guests (open
+ * a second tab, then click it in the sidebar), and both keep running when they
+ * are not on screen. With a boolean, the first guest to navigate away cleared
+ * the mark while the other was still capturing: the one cue the user has that
+ * an off-screen page has the camera, switched off by an unrelated page. Found
+ * by review 2026-12-02.
+ *
+ * So the mark goes out when the count rises from nothing, and only comes back
+ * off when it returns to nothing. The remaining imprecision is that both of an
+ * add-on's tabs show it when one is capturing, which is the direction to be
+ * wrong in.
+ */
 function showMediaIndicator(wc: WebContents, addonId: string): void {
   const id = wc.id;
   if (indicated.has(id)) return;
   indicated.add(id);
+
   const send = (active: boolean) => {
     for (const win of BrowserWindow.getAllWindows()) {
+      // Guarded, as `broadcastAddonEvent` is: `clear` runs from the guest's
+      // own `destroyed` handler, which on app close fires while the host
+      // window is being torn down — and `send` on a destroyed webContents
+      // throws, with nothing above it to catch an uncaught main-process
+      // exception.
+      if (win.isDestroyed() || win.webContents.isDestroyed()) continue;
       win.webContents.send("addons:media-access", { addonId, active });
     }
   };
+
+  const before = capturing.get(addonId) ?? 0;
+  capturing.set(addonId, before + 1);
+  if (before === 0) send(true);
+
   const clear = () => {
-    if (indicated.delete(id)) send(false);
+    if (!indicated.delete(id)) return;
+    const left = (capturing.get(addonId) ?? 1) - 1;
+    if (left > 0) {
+      capturing.set(addonId, left);
+      return;
+    }
+    capturing.delete(addonId);
+    send(false);
   };
-  send(true);
   wc.once("did-navigate", clear);
   wc.once("destroyed", clear);
 }
@@ -119,6 +191,7 @@ function installPermissionHandlers(s: Session): void {
     // an addon webview the main process itself registered, asking for media.
     const addonId = wc && getAddonIdForSender(wc.id);
     if (permission !== "media" || !addonId) return callback(false);
+    if (!asksForItself(addonId, details)) return callback(false);
     const mediaTypes = ((details as MediaAccessPermissionRequest)?.mediaTypes ?? []) as Array<
       "video" | "audio"
     >;
@@ -129,6 +202,7 @@ function installPermissionHandlers(s: Session): void {
     const addonId = wc && getAddonIdForSender(wc.id);
     const mediaType = details?.mediaType;
     if (permission !== "media" || !addonId || !mediaType) return false;
+    if (!asksForItself(addonId, details)) return false;
     return (
       grantsMedia(getGrantedPermissions(addonId), [mediaType]) &&
       allowedThisLaunch.has(`${addonId}:${mediaType}`)

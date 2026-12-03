@@ -23,6 +23,7 @@ import {
   type WebContentsStub,
 } from "./stubs/electron";
 import { installPermissionPolicy, registerAppWindow } from "../electron/permissions";
+import { registerAddonWebContents } from "../electron/addons/webviews";
 
 const tests: [string, () => void | Promise<void>][] = [];
 function test(name: string, fn: () => void | Promise<void>): void {
@@ -109,6 +110,58 @@ test("the default session is covered even if session-created never fires", async
     session.defaultSession.checkHandler!(makeWebContents("webview"), "media"),
     false,
   );
+});
+
+// ── a granted add-on's own page, and what it embeds ────────────────────────
+
+/** An add-on registered the way `did-attach-webview` registers one. */
+function addonWebContents(): WebContentsStub {
+  const wc = makeWebContents("webview");
+  registerAddonWebContents(wc as never, "video-chat");
+  return wc;
+}
+
+test("a frame the add-on embedded is refused, whatever the add-on was granted", () => {
+  // Found by review 2026-12-02. The handlers are told which webContents asked,
+  // and an iframe shares its host's — so without a frame check a granted
+  // add-on could embed a remote page, let it call getUserMedia, and the user
+  // would be asked UNDER THE ADD-ON'S NAME to hand the camera to a third
+  // party. A granted add-on can capture and relay by itself, so what this
+  // protects is the name the consent is collected on, and an injection flaw in
+  // an add-on's page turning into capture by whatever origin was injected.
+  const s = policyOnNewSession();
+  const wc = addonWebContents();
+  assert.strictEqual(
+    s.checkHandler!(wc, "media", "https://third.party", {
+      mediaType: "video",
+      isMainFrame: false,
+      requestingUrl: "https://third.party/call",
+    }),
+    false,
+    "a third-party frame was allowed to ask",
+  );
+});
+
+test("a host that merely starts with the add-on's id is not the add-on", () => {
+  // Parsed rather than prefix-matched: `mosaic-addon://video-chat.evil.test`
+  // begins with the right characters and is a different host.
+  const s = policyOnNewSession();
+  const wc = addonWebContents();
+  for (const url of [
+    "mosaic-addon://video-chat.evil.test/x",
+    "mosaic-addon://evil/video-chat",
+    "not a url at all",
+  ]) {
+    assert.strictEqual(
+      s.checkHandler!(wc, "media", url, {
+        mediaType: "video",
+        isMainFrame: false,
+        requestingUrl: url,
+      }),
+      false,
+      url,
+    );
+  }
 });
 
 // =============================================================================
