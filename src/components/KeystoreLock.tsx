@@ -20,6 +20,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { KeyRound, Loader2, Lock, X } from "lucide-react";
+import { PassphraseChooser } from "./PassphraseChooser";
 import type { KeystoreState } from "../../electron/keystore/ipc";
 
 /** What the store's state means for this component, in one word. */
@@ -117,7 +118,6 @@ export const KeystoreLock: React.FC = () => {
   const [state, setState] = useState<KeystoreState | null>(null);
   const [open, setOpen] = useState(false);
   const [passphrase, setPassphrase] = useState("");
-  const [again, setAgain] = useState("");
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
 
@@ -158,21 +158,18 @@ export const KeystoreLock: React.FC = () => {
   if (mood === "quiet") return null;
   const words = WORDS[mood];
 
-  // A passphrase that CREATES something has to be typed twice. The moment it
-  // is accepted, migration moves every secret into the store and removes the
-  // plaintext it came from — so a typo here does not fail, it silently takes
-  // the keys with it. Unlocking needs no confirmation: a wrong one just does
-  // not open, and the user can try again.
+  // A passphrase that CREATES something is generated, never typed: the moment
+  // it is accepted, migration moves every secret into the store and removes
+  // the plaintext it came from, so a value the user invented — or mistyped —
+  // takes the keys with it. `PassphraseChooser` hands back the empty string
+  // until they have said they wrote it down, which is what keeps the button
+  // disabled. Unlocking is typed: they are entering what they were given.
   const isNewSecret = mood === "unprotected" || mood === "exposed";
   // The two dead ends have nothing to type: no wrap here will open the store,
   // so a field would be an invitation to guess at something that was never set.
   const canType = mood !== "unopenable" && mood !== "stranded";
 
   const unlock = async (): Promise<void> => {
-    if (isNewSecret && passphrase !== again) {
-      setFailed("Those two do not match.");
-      return;
-    }
     setBusy(true);
     setFailed(null);
     try {
@@ -185,7 +182,6 @@ export const KeystoreLock: React.FC = () => {
             : await keystore?.unlock(passphrase);
       if (answer?.ok === true) {
         setPassphrase("");
-        setAgain("");
         setOpen(false);
         await read();
         announceKeystoreChange();
@@ -230,42 +226,31 @@ export const KeystoreLock: React.FC = () => {
 
             <p className="text-xs text-gray-400 leading-relaxed">{words.body}</p>
 
-            {canType && (
-              <>
-                <input
-                  type="password"
-                  autoFocus
-                  value={passphrase}
-                  onChange={(event) => setPassphrase(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && !isNewSecret && passphrase.length > 0 && !busy) {
-                      void unlock();
-                    }
-                  }}
-                  placeholder={isNewSecret ? "Choose a passphrase — at least 8 characters" : "Passphrase"}
-                  className="w-full px-3 py-2 text-sm bg-gray-900 border border-gray-800 rounded-lg text-gray-100 placeholder-gray-600 focus:outline-none focus:border-indigo-500"
-                />
-                {isNewSecret && (
-                  <input
-                    type="password"
-                    value={again}
-                    onChange={(event) => setAgain(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && again.length > 0 && !busy) void unlock();
-                    }}
-                    placeholder="And again"
-                    className="w-full px-3 py-2 text-sm bg-gray-900 border border-gray-800 rounded-lg text-gray-100 placeholder-gray-600 focus:outline-none focus:border-indigo-500"
-                  />
-                )}
-                {isNewSecret && (
-                  <p className="text-[11px] text-gray-600">
-                    Nothing here can recover it for you. Your keys move into the store as soon as
-                    you set it, and they come out of the files they are in now.
-                  </p>
-                )}
-                {failed && <p className="text-xs text-red-400">{failed}</p>}
-              </>
+            {isNewSecret && (
+              <PassphraseChooser
+                onReady={setPassphrase}
+                consequence={
+                  "Nothing here can recover it for you, and your keys move into the store as soon " +
+                  "as you accept it."
+                }
+              />
             )}
+
+            {canType && !isNewSecret && (
+              <input
+                type="password"
+                autoFocus
+                value={passphrase}
+                onChange={(event) => setPassphrase(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && passphrase.length > 0 && !busy) void unlock();
+                }}
+                placeholder="Passphrase"
+                className="w-full px-3 py-2 text-sm bg-gray-900 border border-gray-800 rounded-lg text-gray-100 placeholder-gray-600 focus:outline-none focus:border-indigo-500"
+              />
+            )}
+
+            {failed && <p className="text-xs text-red-400">{failed}</p>}
 
             <div className="flex items-center justify-end gap-2">
               <button
@@ -277,7 +262,7 @@ export const KeystoreLock: React.FC = () => {
               {canType && (
                 <button
                   onClick={() => void unlock()}
-                  disabled={busy || passphrase.length === 0 || (isNewSecret && again.length === 0)}
+                  disabled={busy || passphrase.length === 0}
                   className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:bg-gray-700 disabled:cursor-not-allowed text-white rounded-lg text-sm font-medium transition-colors flex items-center gap-1.5"
                 >
                   {busy ? <Loader2 size={14} className="animate-spin" /> : <KeyRound size={14} />}

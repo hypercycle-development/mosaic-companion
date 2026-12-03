@@ -38,6 +38,7 @@ import {
   unlock,
   unopenableReason,
 } from "./store";
+import { suggestPassphrase, type SuggestionKind } from "./generate";
 import { migrateSecrets } from "./migrate";
 import { createProtectedStore, needsPassphraseToStart } from "./startup";
 
@@ -159,6 +160,18 @@ export function registerKeystoreIpc(getMainWindow: () => BrowserWindow | null): 
     return report.created === true
       ? { ok: true, state: keystoreState(), moved: report.migrated }
       : { ok: false, reason: report.note, state: keystoreState() };
+  });
+
+  /**
+   * A passphrase the user did not have to invent. Generated here because the
+   * wordlist and the CSPRNG both belong on this side, and because a renderer
+   * that drew its own would be one `Math.random` away from a passphrase worth
+   * nothing. Call it again for another.
+   */
+  ipcMain.handle("secrets:suggest", (event, kind: unknown, count: unknown) => {
+    if (!guard(event)) return refuse;
+    const asked: SuggestionKind = kind === "characters" ? "characters" : "words";
+    return { ok: true, suggestion: suggestPassphrase(asked, count as number | undefined) };
   });
 
   ipcMain.handle("secrets:lock", (event) => {

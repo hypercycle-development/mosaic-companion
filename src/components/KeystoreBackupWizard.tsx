@@ -17,6 +17,7 @@
 
 import React, { useState } from "react";
 import { Check, Download, FileCheck2, KeyRound, Loader2, X } from "lucide-react";
+import { PassphraseChooser } from "./PassphraseChooser";
 
 type Step = "passphrase" | "save" | "check" | "done";
 
@@ -28,12 +29,12 @@ interface Props {
   onChanged: () => void | Promise<void>;
 }
 
-const MIN_LENGTH = 8;
-
 export const KeystoreBackupWizard: React.FC<Props> = ({ hasPassphrase, onClose, onChanged }) => {
   const [step, setStep] = useState<Step>(hasPassphrase ? "save" : "passphrase");
+  // Empty until `PassphraseChooser` has one the user says they have kept, which
+  // is what keeps the button disabled — there is nothing to validate here any
+  // more, because there is nothing the user can type.
   const [passphrase, setPassphrase] = useState("");
-  const [again, setAgain] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [savedTo, setSavedTo] = useState<string | null>(null);
@@ -42,10 +43,6 @@ export const KeystoreBackupWizard: React.FC<Props> = ({ hasPassphrase, onClose, 
   const keystore = window.electronAPI?.keystore;
 
   const setThePassphrase = async (): Promise<void> => {
-    if (passphrase !== again) {
-      setProblem("Those two do not match.");
-      return;
-    }
     setBusy(true);
     setProblem(null);
     try {
@@ -139,29 +136,17 @@ export const KeystoreBackupWizard: React.FC<Props> = ({ hasPassphrase, onClose, 
         {step === "passphrase" && (
           <>
             <p className="text-xs text-gray-400 leading-relaxed">
-              Right now these keys open on this computer and nowhere else. Choose a passphrase and
+              Right now these keys open on this computer and nowhere else. Take a passphrase and
               they can be opened from a backup too — on a new machine, or after this one&apos;s
               keyring is reset. You will not be asked for it day to day.
             </p>
-            <input
-              type="password"
-              autoFocus
-              value={passphrase}
-              onChange={(event) => setPassphrase(event.target.value)}
-              placeholder={`A passphrase — at least ${MIN_LENGTH} characters`}
-              className="w-full px-3 py-2 text-sm bg-gray-900 border border-gray-800 rounded-lg text-gray-100 placeholder-gray-600 focus:outline-none focus:border-indigo-500"
+            <PassphraseChooser
+              onReady={setPassphrase}
+              consequence={
+                "If you lose both this and this computer's keyring, the keys are gone — nothing " +
+                "here can recover it for you."
+              }
             />
-            <input
-              type="password"
-              value={again}
-              onChange={(event) => setAgain(event.target.value)}
-              placeholder="And again"
-              className="w-full px-3 py-2 text-sm bg-gray-900 border border-gray-800 rounded-lg text-gray-100 placeholder-gray-600 focus:outline-none focus:border-indigo-500"
-            />
-            <p className="text-[11px] text-gray-600">
-              Nothing here can recover it for you. If you lose both this passphrase and this
-              computer&apos;s keyring, the keys are gone.
-            </p>
           </>
         )}
 
@@ -215,7 +200,7 @@ export const KeystoreBackupWizard: React.FC<Props> = ({ hasPassphrase, onClose, 
           {step === "passphrase" && (
             <button
               onClick={() => void setThePassphrase()}
-              disabled={busy || passphrase.length < MIN_LENGTH || again.length === 0}
+              disabled={busy || passphrase.length === 0}
               className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:bg-gray-700 disabled:cursor-not-allowed text-white rounded-lg text-sm font-medium flex items-center gap-1.5"
             >
               {busy ? <Loader2 size={14} className="animate-spin" /> : <KeyRound size={14} />}
