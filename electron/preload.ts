@@ -95,6 +95,35 @@ contextBridge.exposeInMainWorld("electronAPI", {
     deleteAll: (agentId: string) =>
       ipcRenderer.invoke("ai-agents-history:delete-all", agentId),
   },
+  // The key store. Every channel is refused unless it comes from the main
+  // window's main frame, so none of this is reachable from an add-on.
+  //
+  // `unlock()` opens the data key and holds it; a value is decrypted only when
+  // something needs one, and once per session rather than once per secret. On
+  // a machine whose keychain holds the wrap it opens SILENTLY at launch and the
+  // renderer never has to ask — which is why the prompt below exists only for
+  // the machines where it does.
+  keystore: {
+    state: () => ipcRenderer.invoke("secrets:state"),
+    /** For a machine that cannot protect a store on its own: make one. */
+    create: (passphrase: string) => ipcRenderer.invoke("secrets:create", passphrase),
+    /** A generated passphrase. Call it again for another. */
+    suggest: (kind: "words" | "characters", count?: number) =>
+      ipcRenderer.invoke("secrets:suggest", kind, count),
+    /** No argument is the silent keychain attempt; a string is the user's. */
+    unlock: (passphrase?: string) => ipcRenderer.invoke("secrets:unlock", passphrase),
+    lock: () => ipcRenderer.invoke("secrets:lock"),
+    setPassphrase: (passphrase: string) =>
+      ipcRenderer.invoke("secrets:set-passphrase", passphrase),
+    /** The way out of a store wrapped by something that is not protection. */
+    rewrap: (passphrase: string) => ipcRenderer.invoke("secrets:rewrap", passphrase),
+    backupReadiness: () => ipcRenderer.invoke("secrets:backup-readiness"),
+    /** Written main-side to a file the user chooses. The bytes never come here. */
+    exportBackup: () => ipcRenderer.invoke("secrets:export"),
+    inspectBackup: (passphrase: string) =>
+      ipcRenderer.invoke("secrets:inspect-backup", passphrase),
+    reveal: (id: string) => ipcRenderer.invoke("secrets:reveal", id),
+  },
   mcpAPI,
   osAPI,
   gmail: gmailAPI,
@@ -102,11 +131,18 @@ contextBridge.exposeInMainWorld("electronAPI", {
     execute: (
       fullName: string,
       args: Record<string, unknown>,
-      context?: { agentId?: string },
+      context?: { agentId?: string; turnHandle?: string },
     ) => ipcRenderer.invoke("tools:execute", fullName, args, context),
     listModules: () => ipcRenderer.invoke("tools:list-modules"),
     getSystemPrompt: () => ipcRenderer.invoke("tools:get-system-prompt"),
     getActionPatterns: () => ipcRenderer.invoke("tools:get-action-patterns"),
+  },
+  // Agent turns. `open` returns an opaque handle to pass as
+  // `context.turnHandle` on `tools:execute`; the main process resolves it to
+  // the agent. A handle only works from the window that opened it.
+  turns: {
+    open: (agentId: string) => ipcRenderer.invoke("turns:open", agentId),
+    close: (handle: string) => ipcRenderer.invoke("turns:close", handle),
   },
   // Linux AppImage sandbox state (read-only)
   sandbox: {
@@ -337,6 +373,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
       stat: (targetPath: string) => ipcRenderer.invoke("ide:fs:stat", targetPath),
       openFolder: () => ipcRenderer.invoke("ide:fs:open-folder"),
     },
+    // What the editor is allowed to reach, and the user's say in it. A
+    // default rather than a wall: see electron/integrations/ide/boundary.ts.
+    access: {
+      get: () => ipcRenderer.invoke("ide:access:get"),
+      set: (level: "protected" | "secrets" | "open") => ipcRenderer.invoke("ide:access:set", level),
+    },
     pty: {
       create: (cwd: string) => ipcRenderer.invoke("ide:pty:create", cwd),
       write: (id: string, data: string) => ipcRenderer.invoke("ide:pty:write", id, data),
@@ -389,6 +431,19 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ) => ipcRenderer.invoke("vault:update-entry", boxId, entryId, updates),
     deleteEntry: (boxId: string, entryId: string) =>
       ipcRenderer.invoke("vault:delete-entry", boxId, entryId),
+  },
+  // Grants — folder access held by agents and addons. Making one is two calls:
+  // `pickFolder` opens the picker in the main process and is the only way a
+  // path becomes grantable, then `create` names the holders.
+  grants: {
+    list: () => ipcRenderer.invoke("grants:list"),
+    revoke: (id: string) => ipcRenderer.invoke("grants:revoke", id),
+    pickFolder: () => ipcRenderer.invoke("grants:pick-folder"),
+    // Call this when the user backs out of naming holders: the pick is
+    // permission for the grant they were making, and they stopped making it.
+    forgetPick: () => ipcRenderer.invoke("grants:forget-pick"),
+    create: (folder: string, holders: { type: string; id: string }[]) =>
+      ipcRenderer.invoke("grants:create", folder, holders),
   },
 });
 

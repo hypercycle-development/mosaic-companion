@@ -7,6 +7,7 @@ import {
   StopCircle,
   Bot,
 } from "lucide-react";
+import { KeystoreLock } from "./KeystoreLock";
 
 interface BottomBarProps {
   onSubmit: (text: string) => void;
@@ -129,11 +130,18 @@ export const BottomBar: React.FC<BottomBarProps> = ({
           )}
         </div>
       </div>
-      <div className="text-center mt-2 flex items-center justify-center gap-2 opacity-50">
-        <Sparkles size={10} className="text-indigo-400" />
-        <span className="text-[10px] text-gray-500 font-mono tracking-widest uppercase">
-          MosAIc AI Engine Active
-        </span>
+      {/* The status line is the one place on screen that is always visible —
+          the sidebar collapses to nothing — so the key store's locked mark
+          lives here rather than in a tab the user may never open. It renders
+          nothing at all when the store is open, which is the ordinary case. */}
+      <div className="text-center mt-2 flex items-center justify-center gap-3">
+        <div className="flex items-center gap-2 opacity-50">
+          <Sparkles size={10} className="text-indigo-400" />
+          <span className="text-[10px] text-gray-500 font-mono tracking-widest uppercase">
+            MosAIc AI Engine Active
+          </span>
+        </div>
+        <KeystoreLock />
       </div>
     </div>
   );

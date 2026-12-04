@@ -9,6 +9,7 @@ import fs from "fs";
 import path from "path";
 import { getErrorMessage } from "./utils";
 import { isToggleableTab } from "../src/tabs/registry";
+import { isIdeAccess, type IdeAccess } from "./integrations/ide/boundary";
 
 // =============================================================================
 // Type Definitions
@@ -39,6 +40,12 @@ interface Settings {
    * Presentation state only — nothing else reads this map.
    */
   tabVisibility: Record<string, boolean>;
+  /**
+   * How much the IDE's filesystem access is held to — see
+   * `electron/integrations/ide/boundary.ts`. The default refuses what the
+   * grant layer refuses; the user may lower it for their own files.
+   */
+  ideAccess: IdeAccess;
 }
 
 // =============================================================================
@@ -55,6 +62,7 @@ const DEFAULT_SETTINGS: Settings = {
   gmailAutoMarkRead: false, // Auto-mark emails as read when viewed
   autoDisplayMedia: false, // Media from tool calls is blocked by default (requires user confirmation)
   tabVisibility: {}, // Empty = all tabs visible; only toggleable tabs may be hidden
+  ideAccess: "protected", // The editor is held to the same boundary as a grant until the user says otherwise
 };
 
 // Current settings (loaded from file or defaults)
@@ -187,6 +195,21 @@ export function setGmailAutoMarkRead(value) {
  * Get auto-display-media setting.
  * When false (default), media from tool calls shows a confirmation prompt before rendering.
  */
+/**
+ * How much the editor is held to. An unreadable or unrecognised value reads as
+ * `protected`: a settings file that has been edited into nonsense must not be
+ * a way to turn the boundary off.
+ */
+export function getIdeAccess(): IdeAccess {
+  return isIdeAccess(settings.ideAccess) ? settings.ideAccess : "protected";
+}
+
+export function setIdeAccess(value: unknown): { success: boolean; error?: string } {
+  if (!isIdeAccess(value)) return { success: false, error: "Unknown access level" };
+  settings.ideAccess = value;
+  return saveSettings();
+}
+
 export function getAutoDisplayMedia(): boolean {
   return settings.autoDisplayMedia ?? false;
 }

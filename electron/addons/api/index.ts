@@ -26,6 +26,7 @@ import { ApiValidationError, ApiPermissionError, type ApiNamespace, type AddonAp
 import { methods as systemMethods } from "./system";
 import { methods as settingsMethods } from "./settings";
 import { methods as filesMethods } from "./files";
+import { methods as foldersMethods } from "./folders";
 import { methods as eventsMethods } from "./events";
 import { methods as uiMethods } from "./ui";
 import { methods as walletMethods } from "./wallet";
@@ -39,6 +40,10 @@ const NAMESPACES: Record<string, ApiNamespace> = {
   system: systemMethods,
   settings: settingsMethods,
   files: filesMethods,
+  // `files` is this addon's own data directory and carries no permission;
+  // `folders` is the user's filesystem and carries one per method, plus a
+  // grant checked on every call. Adjacent names, different trust entirely.
+  folders: foldersMethods,
   events: eventsMethods,
   ui: uiMethods,
   wallet: walletMethods,

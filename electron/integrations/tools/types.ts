@@ -13,10 +13,32 @@
 /**
  * Context about who is executing a tool.
  * Threaded through the ToolRegistry so handlers can enforce access control.
+ *
+ * Two of the four fields are caller-supplied and two are not:
+ *
+ * - `agentId` and `turnHandle` arrive from the caller. Any renderer can send
+ *   any `agentId`.
+ * - `resolvedAgentId` and `turnId` are written only in the main process, by
+ *   `resolveExecutionContext` in `registry.ts`, from `resolveTurn`. The
+ *   `tools:execute` handler strips both off every incoming message before use,
+ *   so a renderer-supplied value never survives.
+ *
+ * `resolvedAgentId === undefined` means the caller presented no turn, so the
+ * call is unattributed.
  */
 export interface ExecutionContext {
-  /** The agent ID making the call (undefined for user-initiated calls) */
+  /** The agent ID making the call (undefined for user-initiated calls). Caller-supplied: a claim. */
   agentId?: string;
+  /**
+   * Opaque handle from `turns:open`. Caller-supplied, but unforgeable and
+   * bound to the sender. Stripped once resolved, so a tool handler never sees
+   * it — the resolved fields below are what a handler reads.
+   */
+  turnHandle?: string;
+  /** The agent `turnHandle` resolved to. Written in the main process only. */
+  resolvedAgentId?: string;
+  /** Stable non-secret label for the resolved turn, for correlating logs. Written in the main process only. */
+  turnId?: string;
 }
 
 // =============================================================================
@@ -31,11 +53,24 @@ export interface ToolDefinition {
   handler: (args: Record<string, unknown>, context?: ExecutionContext) => Promise<ToolResult>;
 }
 
+/**
+ * Why a registry call failed, as a field rather than as prose.
+ *
+ * `no-such-module` means nobody here owns that name, and is the only value
+ * that says anything about routing; `no-such-tool` means the module owns the
+ * name and the tool inside it does not. A caller reads this field and never
+ * the error sentence — reading the sentence is what let a domain refusal
+ * containing the words "not found" be taken for a routing answer.
+ */
+export type ToolFailureReason = "no-such-module" | "no-such-tool";
+
 /** Result returned by any tool handler */
 export interface ToolResult {
   success: boolean;
   data?: unknown;
   error?: string;
+  /** Set by the registry, never by a tool handler. See ToolFailureReason. */
+  reason?: ToolFailureReason;
   /** Optional UI blocks for visual rendering (WASM tools) */
   ui?: unknown[];
   /** How the agent should handle this response: "display" (UI is the answer) or "analyze" (agent comments) */

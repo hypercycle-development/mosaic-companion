@@ -169,6 +169,10 @@ export const PERMISSION_VOCABULARY: readonly string[] = [
   "nodes:read",
   "shell:open-external",
   "buckets:publish",
+  // The declaration half of folder grants. It unlocks nothing on its own: an
+  // addon holding it reads a folder only once the user has granted that folder
+  // to it on the Access screen, and the grant is re-checked on every call.
+  "folders:read",
 ];
 
 /**

@@ -562,7 +562,18 @@ const web3Tools: ToolDefinition[] = [
 
       const tokenSymbol = (args.token as string).toUpperCase();
       const token = findToken(tokenSymbol);
-      if (!token) return { success: false, error: `Token "${tokenSymbol}" not found. Add it in Web3 settings first.` };
+      // Addressed to the agent that receives it, which cannot open a settings
+      // screen: name what it may do instead, and do not imply the settings
+      // panel is the only route to a token when this module also looks one up
+      // on-chain.
+      if (!token)
+        return {
+          success: false,
+          error:
+            `"${tokenSymbol}" is not in this wallet's token list, so no transfer was made. ` +
+            `Look it up with lookup_token_onchain if you have its contract address, ` +
+            `or ask the user to add it in Web3 settings.`,
+        };
       if (token.isNative) return { success: false, error: "Use transfer_eth for native ETH transfers." };
 
       const amount = parseFloat(args.amount as string);
@@ -875,8 +886,23 @@ const web3Tools: ToolDefinition[] = [
   },
   {
     name: "delete-wallet",
-    description: "Delete the stored Ethereum private key.",
-    handler: async () => ({ success: deleteWalletKey() }),
+    description:
+      "Delete the stored Ethereum private key. Only the user can do this, from Web3 settings; " +
+      "a call attributed to an agent is refused.",
+    handler: async (_args, context) => {
+      // Irreversible, and potentially the loss of real funds. An agent does not
+      // get to do it until agents handle their own wallets well enough to own
+      // the consequences. `resolvedAgentId` is written in the main process from
+      // an open turn, so it is set exactly when a call belongs to an agent; the
+      // settings screen's own call carries no turn and is unaffected.
+      if (context?.resolvedAgentId) {
+        return {
+          success: false,
+          error: "Deleting the wallet is not something an agent may do. The user can do it in Web3 settings.",
+        };
+      }
+      return { success: deleteWalletKey() };
+    },
   },
   {
     name: "wallet-exists",

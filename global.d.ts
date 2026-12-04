@@ -1,6 +1,9 @@
 import type { AIAgentConfig, ChatSession } from './types/ai';
 import type { ChatSettings, Room, StoredMessage, Member } from './types/chat';
 import type { ToolManifest, InstalledTool, ChronicleSource, ChronicleEntryType, ChronicleEntry, ChronicleQuery } from './electron/integrations/sandbox/types';
+import type { GrantRow, PickResult } from './electron/grants/surface';
+import type { KeystoreState } from './electron/keystore/ipc';
+import type { Holder } from './electron/grants/types';
 
 declare global {
   // Vault types
@@ -272,9 +275,16 @@ declare global {
           ) => Promise<{ success: boolean; signature?: string; error?: string }>;
       };
 
+      // Agent turns — the `turnHandle` tools.execute cites. The main process
+      // reads the calling agent from the handle; `agentId` alone is a claim.
+      turns: {
+          open: (agentId: string) => Promise<{ success: boolean; handle?: string; error?: string }>;
+          close: (handle: string) => Promise<{ success: boolean; closed?: boolean; error?: string }>;
+      };
+
       // Tools registry bridge
       tools: {
-          execute: (fullName: string, args: Record<string, unknown>, context?: { agentId?: string }) => Promise<{ success: boolean; data?: unknown; error?: string }>;
+          execute: (fullName: string, args: Record<string, unknown>, context?: { agentId?: string; turnHandle?: string }) => Promise<{ success: boolean; data?: unknown; error?: string }>;
           listModules: () => Promise<Array<{ name: string; displayName: string; toolCount: number; tools: Array<{ name: string; description: string }> }>>;
           getSystemPrompt: () => Promise<string>;
           getActionPatterns: () => Promise<Array<{ moduleName: string; toolName: string; pattern: string; flags: string }>>;
@@ -292,6 +302,17 @@ declare global {
           rename: (oldPath: string, newPath: string) => Promise<{ success: boolean; error?: string }>;
           stat: (targetPath: string) => Promise<{ success: boolean; stat?: { size: number; isDirectory: boolean; isFile: boolean; modifiedMs: number }; error?: string }>;
           openFolder: () => Promise<{ success: boolean; path?: string; error?: string }>;
+        };
+        /**
+         * What the editor may reach. A default rather than a wall: the user
+         * may lower it, and `assistiveTechnology` is reported so the warning
+         * for doing so can say what it costs on their machine.
+         */
+        access: {
+          get: () => Promise<{ level: "protected" | "secrets" | "open"; assistiveTechnology: boolean }>;
+          set: (
+            level: "protected" | "secrets" | "open",
+          ) => Promise<{ success: boolean; error?: string }>;
         };
         pty: {
           create: (cwd: string) => Promise<{ success: boolean; id?: string; error?: string }>;
@@ -341,6 +362,74 @@ declare global {
           error?: string;
         }>;
         deleteEntry: (boxId: string, entryId: string) => Promise<{ success: boolean; error?: string }>;
+      };
+
+      /**
+       * The key store. Same guard as `grants`: the main window's main frame and
+       * nothing else, so a refusal here is not an error to retry.
+       */
+      keystore: {
+        state: () => Promise<{ ok: boolean; state?: KeystoreState; reason?: string }>;
+        /** Creates the store behind a passphrase and migrates what was waiting. */
+        create: (passphrase: string) => Promise<{ ok: boolean; state?: KeystoreState; reason?: string }>;
+        /**
+         * A generated passphrase — the only kind the creation paths accept.
+         * Call it again for another; nothing remembers the last one.
+         */
+        suggest: (
+          kind: "words" | "characters",
+          count?: number,
+        ) => Promise<{
+          ok: boolean;
+          suggestion?: { value: string; kind: "words" | "characters"; count: number; bits: number };
+          reason?: string;
+        }>;
+        /**
+         * No argument attempts the keychain silently; a string is the user's
+         * passphrase. `ok: false` with a state means it did not open — there is
+         * no separate verifier, the wrap's own tag is the check.
+         */
+        unlock: (passphrase?: string) => Promise<{ ok: boolean; state?: KeystoreState; reason?: string }>;
+        lock: () => Promise<{ ok: boolean; state?: KeystoreState }>;
+        setPassphrase: (passphrase: string) => Promise<{ ok: boolean; state?: KeystoreState; reason?: string }>;
+        rewrap: (passphrase: string) => Promise<{ ok: boolean; state?: KeystoreState; reason?: string }>;
+        backupReadiness: () => Promise<{ ok: boolean; readiness?: unknown; reason?: string }>;
+        /** The file is written main-side to a path the user chooses. */
+        exportBackup: () => Promise<{ ok: boolean; path?: string; reason?: string }>;
+        inspectBackup: (passphrase: string) => Promise<{ ok: boolean; reason?: string; entries?: unknown }>;
+        /** Refused unless the entry is marked revealable. */
+        reveal: (id: string) => Promise<{ ok: boolean; value?: string; reason?: string }>;
+      };
+
+      /**
+       * Folder access held by agents and addons. Every channel answers only the
+       * main window's main frame, so a failure here is a refusal rather than an
+       * error to retry.
+       */
+      grants: {
+        list: () => Promise<{ success: boolean; rows?: GrantRow[]; error?: string }>;
+        /**
+         * `persisted: false` with `success: true` is a real state: revoked for
+         * this session, granted again after a restart. Say so rather than
+         * collapsing it into a boolean.
+         */
+        revoke: (id: string) => Promise<{ success: boolean; persisted?: boolean; error?: string }>;
+        /** Opens the picker. Nothing else makes a path grantable. */
+        pickFolder: () => Promise<PickResult>;
+        /**
+         * Drops the pick without granting. Call it when the user backs out of
+         * naming holders: otherwise the path stays grantable with no picker on
+         * screen, which is the standing permission the two steps exist to stop.
+         */
+        forgetPick: () => Promise<{ success: boolean; error?: string }>;
+        create: (
+          folder: string,
+          holders: Holder[],
+        ) => Promise<{
+          success: boolean;
+          error?: string;
+          results?: { holder: Holder | null; success: boolean; id?: string; error?: string }[];
+        }>;
       };
 
       // HyperInsight moved wholesale into its own addon — no

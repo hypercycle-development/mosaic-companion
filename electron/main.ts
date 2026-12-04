@@ -68,7 +68,14 @@ import {
   setBucketEventSink,
 } from "./addons/buckets";
 import { grantBucket, declineBucket, revokeBucket, findBucketGrant } from "./addons/state";
-import { installWebviewAttachGuards, ADDON_PRELOAD_PATH, broadcastAddonEvent } from "./addons/webviews";
+import { installWebviewAttachGuards, ADDON_PRELOAD_PATH, broadcastAddonEvent, getAddonIdForSender } from "./addons/webviews";
+import { closeTurn, closeTurnsForSender, openTurn } from "./turns";
+import { loadGrants } from "./grants";
+import { forgetPicksForSender, registerGrantsIpc } from "./grants/surface";
+import { startKeystore } from "./keystore/startup";
+import { migrateAgentKeys } from "./keystore/migrate";
+import { registerKeystoreIpc } from "./keystore/ipc";
+import { lock as lockKeystore } from "./keystore/store";
 import { ADDON_SCHEME_PRIVILEGE, registerAddonProtocolHandler } from "./addons/protocol";
 import { registerAddonApi } from "./addons/api/index";
 import { broadcastThemeToAddons } from "./addons/theme";
@@ -292,6 +299,23 @@ function createWindow(urlToLoad: string | null = null): BrowserWindow {
   // mosaic-addon:// webview, and preload-stripping for every other one.
   installWebviewAttachGuards(win);
 
+  // Turn handles die with the renderer that opened them. The id is captured
+  // here rather than read in the listener: a destroyed webContents is not a
+  // safe thing to read properties off.
+  //
+  // `did-navigate` covers reload (including the powerMonitor resume reload
+  // below) — the webContents id survives a reload, so without this the new
+  // JS context's turns pile up behind handles nothing holds any more.
+  const rendererId = win.webContents.id;
+  win.webContents.on("destroyed", () => {
+    closeTurnsForSender(rendererId);
+    forgetPicksForSender(rendererId);
+  });
+  win.webContents.on("did-navigate", () => {
+    closeTurnsForSender(rendererId);
+    forgetPicksForSender(rendererId);
+  });
+
   // Pushed to addon webviews subscribed to "window:focus-changed".
   win.on('focus', () => broadcastAddonEvent('window:focus-changed', { focused: true }));
   win.on('blur', () => broadcastAddonEvent('window:focus-changed', { focused: false }));
@@ -334,6 +358,10 @@ function recreateWindow(): void {
 // App Lifecycle
 // =============================================================================
 app.on("before-quit", () => {
+  // Zero the key store's data key. Bounded value, since the process is ending,
+  // but it is what makes "held in memory only while the app runs" true rather
+  // than merely likely.
+  lockKeystore();
   mcpClient.disconnectAll();
   cleanupTools().catch(console.error);
   if (mosaicBotStop) mosaicBotStop().catch(console.error);
@@ -596,6 +624,48 @@ app.whenReady().then(() => {
     })
     .catch((e) => console.error("[Addons] Init failed:", e));
 
+  // The grant policy and the key store, before anything that reads either.
+  // Both are read-only on a profile that has neither: no store is created
+  // unless there is something to move into it, and no prompt is raised here.
+  loadGrants();
+  registerGrantsIpc(() => mainWindow);
+  registerKeystoreIpc(() => mainWindow);
+  try {
+    const keystore = startKeystore();
+    console.log(
+      `[keystore] ${keystore.status}` +
+        (keystore.created ? ", created" : "") +
+        (keystore.exposed ? ", EXPOSED — the user needs a passphrase" : "") +
+        (keystore.note ? ` — ${keystore.note}` : "") +
+        (keystore.migrated
+          ? `, moved ${keystore.migrated.agents.moved} agent and ${keystore.migrated.mcp.moved} MCP secret(s)`
+          : ""),
+    );
+    // Said out loud rather than left silent: a secret this release decided not
+    // to move is still where it was, and the line that reports the migration is
+    // the only place that says so.
+    const deferred = keystore.migrated
+      ? [...keystore.migrated.agents.deferred, ...keystore.migrated.mcp.deferred]
+      : [];
+    if (deferred.length > 0) {
+      console.log(
+        `[keystore] left in place by design, to be moved in a later release: ` +
+          deferred.join(", "),
+      );
+    }
+    const unreadable = keystore.migrated
+      ? [...keystore.migrated.agents.unreadable, ...keystore.migrated.mcp.unreadable]
+      : [];
+    if (unreadable.length > 0) {
+      console.warn(
+        `[keystore] these secrets were already unreadable and must be entered again: ` +
+          unreadable.join(", "),
+      );
+    }
+  } catch (e) {
+    console.error("[keystore] startup failed:", e);
+  }
+
   // Now auto-connect MCP plugins (with correct env already set)
   initPlugins().catch((e) => console.error("[MCP] Plugin init failed:", e));
   initChat();
@@ -687,6 +757,38 @@ ipcMain.handle("window:close", () => {
 
 ipcMain.handle("window:is-maximized", () => {
   return mainWindow ? mainWindow.isMaximized() : false;
+});
+
+// Agent turns — the handle a `tools:execute` call cites so the main process
+// reads the calling agent out of its own table instead of out of the call.
+// Both handlers take identity from `event.sender.id` and nothing else.
+//
+// Addon webviews are refused: addons do not run agent turns, and a handle
+// opened by one would attribute an addon's tool calls to an agent.
+// `getAddonIdForSender` returning undefined is the only "not an addon" test
+// there is — the sender cannot be asked.
+ipcMain.handle("turns:open", async (event: IpcMainInvokeEvent, agentId: string) => {
+  const addonId = getAddonIdForSender(event.sender.id);
+  if (addonId) {
+    console.warn(`[turns] turns:open refused for addon "${addonId}"`);
+    return { success: false, error: "Addons cannot open agent turns" };
+  }
+  try {
+    return { success: true, handle: openTurn(agentId, event.sender.id) };
+  } catch (error) {
+    return { success: false, error: getErrorMessage(error) };
+  }
+});
+
+ipcMain.handle("turns:close", async (event: IpcMainInvokeEvent, handle: string) => {
+  const addonId = getAddonIdForSender(event.sender.id);
+  if (addonId) {
+    console.warn(`[turns] turns:close refused for addon "${addonId}"`);
+    return { success: false, error: "Addons cannot close agent turns" };
+  }
+  // `false` for a handle this sender never had open — not an error worth
+  // raising, since closing twice is the normal shape of a finally block.
+  return { success: true, closed: closeTurn(handle, event.sender.id) };
 });
 
 // File dialog for sandbox tool installation
@@ -834,6 +936,9 @@ ipcMain.handle("ai-agents:add", async (_event: IpcMainInvokeEvent, agent: AIAgen
     const agents = readAgentsStored();
     agents.push(agent);
     writeAgents(agents);
+    // Same reason as the update handler below: a key arriving as plaintext
+    // goes into the store now rather than at the next launch.
+    migrateAgentKeys();
     const agentPath = path.join(agentsHistoryPath, agent.id.toString());
     fs.mkdirSync(agentPath, { recursive: true });
     return { success: true };
@@ -857,6 +962,18 @@ ipcMain.handle("ai-agents:update", async (_event: IpcMainInvokeEvent, id: string
     if (err) return { success: false, error: err };
     agents[index] = merged;
     writeAgents(agents);
+    // A key that lives in the store belongs back in the store. Editing one in
+    // the Agents screen sends plaintext, which `writeAgents` encrypts the old
+    // way — replacing the `sec:v1:` reference and leaving the store holding an
+    // orphan until the next launch, or on a machine with no keychain leaving
+    // the key in the clear meanwhile. Migration is additive and idempotent, so
+    // running it here closes that window to the length of one write. Found by
+    // review 2026-12-03.
+    //
+    // Only when a key actually arrived. The screen sends an update per
+    // keystroke, and without this test renaming an agent cost a store write,
+    // an fsync and a second rewrite of the agents file per character.
+    if (typeof updates.apiKey === "string" && updates.apiKey !== "") migrateAgentKeys();
     return { success: true };
   } catch (error) {
     return { success: false, error: getErrorMessage(error) };

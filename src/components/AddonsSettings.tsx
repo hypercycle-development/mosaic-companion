@@ -62,6 +62,10 @@ const PERMISSION_WORDING: Record<string, string> = {
   "nodes:read": "See your HyperCycle nodes and their AIM data",
   "shell:open-external": "Open links in your browser",
   "buckets:publish": "Share data with other addons you connect it to",
+  // Deliberately "ask for", not "read": this permission on its own reaches
+  // nothing. It lets the addon be offered a folder on the Access screen, and
+  // the user grants one there or does not.
+  "folders:read": "Ask for read access to folders you choose to share",
 };
 
 function describePermission(p: string): string {

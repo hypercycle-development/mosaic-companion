@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
+import { toast } from "react-toastify";
 import {
   ChevronRight,
   ChevronDown,
@@ -125,7 +126,15 @@ export default function FileExplorer({ projectPath, onOpenFile, activeFilePath }
   const loadDir = useCallback(
     async (dirPath: string): Promise<TreeNode[]> => {
       const result = await window.electronAPI.ide.fs.readDir(dirPath);
-      if (!result.success || !result.entries) return [];
+      if (!result.success || !result.entries) {
+        // An empty tree and a refused one looked identical. A project restored
+        // from the last session can now be outside what the editor may reach,
+        // and the user would see nothing with nothing said. Only the root is
+        // worth a message: a failure deeper in is a folder they expanded,
+        // where an empty result is its own answer.
+        if (result.error && dirPath === projectPath) toast.error(result.error);
+        return [];
+      }
       return result.entries.map((entry: DirEntry) => ({
         name: entry.name,
         path: `${dirPath}/${entry.name}`,
@@ -135,7 +144,7 @@ export default function FileExplorer({ projectPath, onOpenFile, activeFilePath }
         expanded: false,
       }));
     },
-    [],
+    [projectPath],
   );
 
   const loadRoot = useCallback(async () => {

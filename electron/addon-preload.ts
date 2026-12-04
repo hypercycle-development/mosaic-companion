@@ -135,6 +135,15 @@ const addonAPI = {
     delete: (relPath: string) => invoke("files", "delete", relPath),
     mkdir: (relDir: string) => invoke("files", "mkdir", relDir),
   },
+  /** Folders the *user* granted this addon, via the grant mediator — needs
+   * the `folders:read` permission AND a grant; neither alone reads anything.
+   * Absolute paths, unlike `files` above, which is jailed to the addon's own
+   * data directory. */
+  folders: {
+    listGranted: () => invoke("folders", "listGranted"),
+    list: (absPath: string) => invoke("folders", "list", absPath),
+    read: (absPath: string) => invoke("folders", "read", absPath),
+  },
   events: {
     on: (channel: string, cb: (payload: unknown) => void): (() => void) => {
       let set = eventListeners.get(channel);
