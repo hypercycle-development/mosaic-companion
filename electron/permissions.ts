@@ -45,6 +45,16 @@ const DEVICE = { video: "camera", audio: "microphone" } as const;
 /** `<addonId>:<mediaType>` pairs the user allowed since launch. */
 const allowedThisLaunch = new Set<string>();
 
+/**
+ * `<addonId>:<mediaType>` pairs refused since launch, by the user or by the
+ * operating system. Held for the same span as an allowance, so that "no" lasts
+ * as long as "yes" does.
+ */
+const refusedThisLaunch = new Set<string>();
+
+/** One dialog per add-on and device set, shared by everyone waiting on it. */
+const inFlight = new Map<string, Promise<boolean>>();
+
 /** webContents ids whose page currently holds a capture grant. */
 const indicated = new Set<number>();
 
@@ -110,23 +120,54 @@ async function requestAddonMedia(
   if (!grantsMedia(getGrantedPermissions(addonId), mediaTypes)) return false;
   const devices = mediaTypes.map((t) => DEVICE[t]);
 
+  // A refusal is remembered for the launch, exactly as an allowance is. Without
+  // it, "Don't Allow" was forgotten the moment it was given, and a page calling
+  // getUserMedia in a loop could raise the dialog again and again — a page the
+  // user has just said no to being able to keep asking is the shape of a
+  // consent dialog nobody reads. Found by review 2026-12-03.
+  if (mediaTypes.some((t) => refusedThisLaunch.has(`${addonId}:${t}`))) return false;
+
   if (!mediaTypes.every((t) => allowedThisLaunch.has(`${addonId}:${t}`))) {
     const name = getLiveManifest(addonId)?.name ?? addonId;
-    const { response } = await dialog.showMessageBox({
-      type: "question",
-      buttons: ["Allow", "Don't Allow"],
-      defaultId: 1,
-      cancelId: 1,
-      message: `${name} wants to use your ${devices.join(" and ")}`,
-      detail: "Allowed until you quit MosAIc.",
-    });
-    if (response !== 0) return false;
-    for (const t of mediaTypes) allowedThisLaunch.add(`${addonId}:${t}`);
+    // One dialog at a time per add-on. Two getUserMedia calls before the first
+    // is answered used to raise two dialogs for the same question; the second
+    // caller now waits on the first answer and is bound by it.
+    const key = `${addonId}:${devices.join("+")}`;
+    let pending = inFlight.get(key);
+    if (!pending) {
+      pending = dialog
+        .showMessageBox({
+          type: "question",
+          buttons: ["Allow", "Don't Allow"],
+          defaultId: 1,
+          cancelId: 1,
+          message: `${name} wants to use your ${devices.join(" and ")}`,
+          detail: "Allowed until you quit MosAIc.",
+        })
+        .then(({ response }) => response === 0)
+        .finally(() => inFlight.delete(key));
+      inFlight.set(key, pending);
+    }
+    const allowed = await pending;
+    if (!allowed) {
+      for (const t of mediaTypes) refusedThisLaunch.add(`${addonId}:${t}`);
+      return false;
+    }
   }
 
   if (process.platform === "darwin") {
-    for (const d of devices) if (!(await systemPreferences.askForMediaAccess(d))) return false;
+    // Recorded only once the operating system has answered too. Writing the
+    // grant before this meant that a macOS refusal left the check handler
+    // reporting granted for the rest of the launch, while every capture failed
+    // — the app saying yes about a device it had been told it could not have.
+    for (const d of devices) {
+      if (!(await systemPreferences.askForMediaAccess(d))) {
+        for (const t of mediaTypes) refusedThisLaunch.add(`${addonId}:${t}`);
+        return false;
+      }
+    }
   }
+  for (const t of mediaTypes) allowedThisLaunch.add(`${addonId}:${t}`);
   showMediaIndicator(wc, addonId);
   return true;
 }
