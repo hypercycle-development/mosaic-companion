@@ -28,9 +28,14 @@ export interface AppStub {
   getPath(name: string): string;
   getName(): string;
   isReady(): boolean;
+  /** Recorded, not dispatched — fire them with `emitAppEvent`. */
+  on(event: string, listener: (...args: any[]) => void): AppStub;
+  whenReady(): Promise<void>;
+  listeners: Map<string, ((...args: any[]) => void)[]>;
 }
 
 function defaultApp(): AppStub {
+  const listeners = new Map<string, ((...args: any[]) => void)[]>();
   return {
     getPath(name: string): string {
       if (name === "userData") return userDataDir;
@@ -40,7 +45,20 @@ function defaultApp(): AppStub {
     },
     getName: () => "mosaic-companion",
     isReady: () => true,
+    on(event, listener) {
+      const existing = listeners.get(event) ?? [];
+      existing.push(listener);
+      listeners.set(event, existing);
+      return this as AppStub;
+    },
+    whenReady: () => Promise.resolve(),
+    listeners,
   };
+}
+
+/** Dispatch an `app.on(...)` event the module under test registered for. */
+export function emitAppEvent(event: string, ...args: any[]): void {
+  for (const listener of app.listeners.get(event) ?? []) listener(...args);
 }
 
 /** Mutable on purpose, same as `safeStorage` below. */
@@ -115,6 +133,103 @@ export function decryptStub(encrypted: Buffer): string {
   }
   return text.slice(STUB_PREFIX.length);
 }
+
+// =============================================================================
+// session / webContents — enough for the permission policy
+// =============================================================================
+
+export type RequestHandler = (
+  wc: WebContentsStub | null,
+  permission: string,
+  callback: (granted: boolean) => void,
+  details?: { mediaTypes?: Array<"video" | "audio"> },
+) => void;
+
+export type CheckHandler = (
+  wc: WebContentsStub | null,
+  permission: string,
+  origin?: string,
+  details?: { mediaType?: "video" | "audio" },
+) => boolean;
+
+/** Captures the handlers the module under test installs, so a test can call them. */
+export interface SessionStub {
+  requestHandler: RequestHandler | null;
+  checkHandler: CheckHandler | null;
+  setPermissionRequestHandler(handler: RequestHandler | null): void;
+  setPermissionCheckHandler(handler: CheckHandler | null): void;
+}
+
+export function makeSession(): SessionStub {
+  return {
+    requestHandler: null,
+    checkHandler: null,
+    setPermissionRequestHandler(handler) {
+      this.requestHandler = handler;
+    },
+    setPermissionCheckHandler(handler) {
+      this.checkHandler = handler;
+    },
+  };
+}
+
+export const session = { defaultSession: makeSession() };
+
+/**
+ * A webContents as far as the permission policy is concerned: an id, a type,
+ * and a `destroyed` event. `destroy()` fires it, which is how a test checks
+ * that a closed window stops being trusted.
+ */
+export interface WebContentsStub {
+  id: number;
+  getType(): string;
+  once(event: string, listener: () => void): void;
+  destroy(): void;
+}
+
+let nextWebContentsId = 1;
+
+export function makeWebContents(type: "window" | "webview" = "window"): WebContentsStub {
+  const onDestroyed: (() => void)[] = [];
+  return {
+    id: nextWebContentsId++,
+    getType: () => type,
+    once(event, listener) {
+      if (event === "destroyed") onDestroyed.push(listener);
+    },
+    destroy() {
+      for (const listener of onDestroyed) listener();
+    },
+  };
+}
+
+// =============================================================================
+// Inert module stubs
+//
+// `electron/permissions.ts` reaches the addon loader for an addon's granted
+// permissions and its manifest name, and the loader in turn pulls the addon
+// protocol module. esbuild bundles that whole graph, so every named import
+// along it has to exist here or the bundle will not build. None of these is
+// exercised by the permission tests — the addon branch is not reached — so
+// they only have to be present and harmless.
+// =============================================================================
+
+export const protocol = {
+  handle(_scheme: string, _handler: (...args: any[]) => any): void {},
+  registerSchemesAsPrivileged(_schemes: unknown[]): void {},
+};
+
+export const net = {
+  fetch(_input: unknown, _init?: unknown): Promise<never> {
+    throw new Error("stub net.fetch: not available in tests");
+  },
+};
+
+export const systemPreferences = {
+  askForMediaAccess(_device: string): Promise<boolean> {
+    throw new Error("stub systemPreferences.askForMediaAccess: not available in tests");
+  },
+};
 
 /** Restore every default. Call between tests, alongside `resetUserData`. */
 export function resetSafeStorage(): void {
