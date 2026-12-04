@@ -89,14 +89,16 @@ export const PassphraseChooser: React.FC<Props> = ({ onReady, consequence }) => 
     [onReady],
   );
 
+  // Once per kind, at its default. NOT keyed on the count: the count comes back
+  // from the generator, which clamps it, so an effect watching it drew twice
+  // for one press at the floor — asking for seven characters, being handed
+  // eight, and drawing a second passphrase on the way back. Found by review
+  // 2026-12-03. The buttons below ask for a count directly instead.
   useEffect(() => {
-    void draw(kind, count);
-  }, [draw, kind, count]);
+    void draw(kind, kind === "words" ? 6 : 16);
+  }, [draw, kind]);
 
-  const choose = (nextKind: Kind): void => {
-    setKind(nextKind);
-    setCount(nextKind === "words" ? 6 : 16);
-  };
+  const step = (delta: number): void => void draw(kind, count + delta);
 
   const keep = (next: boolean): void => {
     setKept(next);
@@ -115,7 +117,7 @@ export const PassphraseChooser: React.FC<Props> = ({ onReady, consequence }) => 
         {(["words", "characters"] as Kind[]).map((option) => (
           <button
             key={option}
-            onClick={() => choose(option)}
+            onClick={() => setKind(option)}
             className={`px-2.5 py-1 rounded-lg transition-colors ${
               kind === option ? "bg-gray-800 text-gray-100" : "text-gray-500 hover:text-gray-300"
             }`}
@@ -125,7 +127,7 @@ export const PassphraseChooser: React.FC<Props> = ({ onReady, consequence }) => 
         ))}
         <div className="flex-1" />
         <button
-          onClick={() => setCount((c) => c - (kind === "words" ? 1 : 4))}
+          onClick={() => step(kind === "words" ? -1 : -4)}
           className="p-1 text-gray-500 hover:text-gray-200 rounded"
           title="Fewer"
         >
@@ -133,7 +135,7 @@ export const PassphraseChooser: React.FC<Props> = ({ onReady, consequence }) => 
         </button>
         <span className="text-gray-500 tabular-nums w-6 text-center">{suggestion?.count ?? count}</span>
         <button
-          onClick={() => setCount((c) => c + (kind === "words" ? 1 : 4))}
+          onClick={() => step(kind === "words" ? 1 : 4)}
           className="p-1 text-gray-500 hover:text-gray-200 rounded"
           title="More"
         >
@@ -161,9 +163,14 @@ export const PassphraseChooser: React.FC<Props> = ({ onReady, consequence }) => 
         </button>
       </div>
 
+      {/* Nothing is said about a passphrase that has not arrived yet: with a
+          zero stood in for the bits, the first paint read "About 0 bits — the
+          weakest offered here". */}
       <p className="text-[11px] text-gray-600">
-        About {suggestion?.bits ?? 0} bits — {strengthWords(suggestion?.bits ?? 0, kind)}. Not a wallet
-        recovery phrase: it opens your stored keys and nothing else.
+        {suggestion
+          ? `About ${suggestion.bits} bits — ${strengthWords(suggestion.bits, kind)}. `
+          : ""}
+        Not a wallet recovery phrase: it opens your stored keys and nothing else.
       </p>
 
       <label className="flex items-start gap-2 text-xs text-gray-300 cursor-pointer">
