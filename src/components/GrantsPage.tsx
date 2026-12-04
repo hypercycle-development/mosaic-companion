@@ -141,11 +141,12 @@ const GrantRowView: React.FC<{
           {showHolder && <span className="shrink-0 text-sm text-gray-200">{holderName}</span>}
           {/* The full path is the hover: long paths neither wrap nor lose which
               folder they name. Drawn rather than left to the `title`
-              attribute — the native tooltip did not appear here at all
-              (reported 2026-12-03), and a path the user cannot read is the one
-              thing this row exists to show. `title` stays as the fallback for
-              anyone reading it through assistive technology. */}
-          <span className="group/path relative flex-1 min-w-0" title={row.path}>
+              attribute, which did not appear reliably here — and when it did,
+              it arrived late and on top of the drawn one, two tooltips saying
+              the same thing. `aria-label` carries the path for anyone reading
+              through assistive technology without asking for a second
+              tooltip. */}
+          <span className="group/path relative flex-1 min-w-0" aria-label={row.path}>
             <span className="block text-sm font-mono text-gray-300 truncate">{row.shortPath}</span>
             <span className="pointer-events-none absolute left-0 top-full z-20 mt-1 hidden whitespace-pre rounded border border-gray-700 bg-gray-950 px-2 py-1 text-xs font-mono text-gray-200 shadow-lg group-hover/path:block">
               {row.path}

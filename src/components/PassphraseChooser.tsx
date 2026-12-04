@@ -44,10 +44,13 @@ interface Props {
  * at 66. Found in a live run 2026-12-03. The claim now moves with the number
  * beside it, and only the default and above keep the absolute form.
  */
-function strengthWords(bits: number): string {
+function strengthWords(bits: number, kind: Kind): string {
   if (bits >= 66) return "not guessable by anyone, at any price";
   if (bits >= 55) return "far beyond anyone who takes a copy of this file";
-  return "the weakest offered here — enough against a stolen copy, and a word or two more is better";
+  // The advice has to name the thing being counted: at the character floor it
+  // said "a word or two more", which is the other mode's unit.
+  const more = kind === "words" ? "another word or two" : "a few more characters";
+  return `the weakest offered here, and enough against a stolen copy; ${more} is better`;
 }
 
 export const PassphraseChooser: React.FC<Props> = ({ onReady, consequence }) => {
@@ -159,7 +162,7 @@ export const PassphraseChooser: React.FC<Props> = ({ onReady, consequence }) => 
       </div>
 
       <p className="text-[11px] text-gray-600">
-        About {suggestion?.bits ?? 0} bits — {strengthWords(suggestion?.bits ?? 0)}. Not a wallet
+        About {suggestion?.bits ?? 0} bits — {strengthWords(suggestion?.bits ?? 0, kind)}. Not a wallet
         recovery phrase: it opens your stored keys and nothing else.
       </p>
 
