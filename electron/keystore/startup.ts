@@ -22,7 +22,12 @@ import {
   status,
   unlock,
 } from "./store";
-import { envWorthProtecting, migrateSecrets, type MigrationReport } from "./migrate";
+import {
+  envMigrationDeferred,
+  envWorthProtecting,
+  migrateSecrets,
+  type MigrationReport,
+} from "./migrate";
 import { pluginManagerInstance } from "../integrations/mcp/plugin";
 
 export interface StartupReport {
@@ -61,6 +66,10 @@ function hasSecretsToMove(): boolean {
         (plugin) =>
           unmigrated(plugin.apiKey) ||
           (plugin.env !== undefined && plugin.env !== null && !isStoreReference(plugin.env) &&
+            // A map this release has decided not to move is not a reason to
+            // make a store — otherwise a wallet holder is asked to protect
+            // something that is then left where it was.
+            !envMigrationDeferred(plugin.env as Record<string, unknown>) &&
             envWorthProtecting(plugin.env as Record<string, unknown>)),
       );
   } catch (error) {

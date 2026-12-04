@@ -389,10 +389,10 @@ check("one name we do not know takes the whole map with it", () => {
   seedPlugins([
     {
       id: "p1",
-      name: "Node tools",
+      name: "A server someone added",
       transport: "stdio",
       command: "node",
-      env: { ELECTRON_RUN_AS_NODE: "1", WALLET_PRIVATE_KEY: "0xdeadbeef" },
+      env: { ELECTRON_RUN_AS_NODE: "1", SOME_TOKEN: "t0ken" },
     },
   ]);
   const report = migrateMcpSecrets();
@@ -400,8 +400,34 @@ check("one name we do not know takes the whole map with it", () => {
   assert.ok(isStoreReference(pluginOnDisk("p1").env), "the map left the file");
   assert.deepStrictEqual(get(mcpEnvId("p1")), {
     ok: true,
-    value: encodeEnvEntry({ ELECTRON_RUN_AS_NODE: "1", WALLET_PRIVATE_KEY: "0xdeadbeef" }),
+    value: encodeEnvEntry({ ELECTRON_RUN_AS_NODE: "1", SOME_TOKEN: "t0ken" }),
   });
+});
+
+check("a map carrying the wallet key is left where it is, and said so", () => {
+  createStore();
+  seedPlugins([
+    {
+      id: "p1",
+      name: "Node tools",
+      transport: "stdio",
+      command: "node",
+      env: { ELECTRON_RUN_AS_NODE: "1", WALLET_PRIVATE_KEY: "0xdeadbeef" },
+    },
+  ]);
+  const report = migrateMcpSecrets();
+  assert.strictEqual(report.moved, 0, "nothing moved");
+  assert.deepStrictEqual(report.deferred, ["p1:env"], "and the report says which");
+  assert.deepStrictEqual(
+    pluginOnDisk("p1").env,
+    { ELECTRON_RUN_AS_NODE: "1", WALLET_PRIVATE_KEY: "0xdeadbeef" },
+    "the map is untouched",
+  );
+  assert.deepStrictEqual(
+    get(mcpEnvId("p1")),
+    { ok: false, reason: "absent" },
+    "and no second copy exists in the store, which is the point: that copy would be revealable",
+  );
 });
 
 check("both passes run together and report separately", () => {

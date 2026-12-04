@@ -640,6 +640,18 @@ app.whenReady().then(() => {
           ? `, moved ${keystore.migrated.agents.moved} agent and ${keystore.migrated.mcp.moved} MCP secret(s)`
           : ""),
     );
+    // Said out loud rather than left silent: a secret this release decided not
+    // to move is still where it was, and the line that reports the migration is
+    // the only place that says so.
+    const deferred = keystore.migrated
+      ? [...keystore.migrated.agents.deferred, ...keystore.migrated.mcp.deferred]
+      : [];
+    if (deferred.length > 0) {
+      console.log(
+        `[keystore] left in place by design, to be moved in a later release: ` +
+          deferred.join(", "),
+      );
+    }
     const unreadable = keystore.migrated
       ? [...keystore.migrated.agents.unreadable, ...keystore.migrated.mcp.unreadable]
       : [];

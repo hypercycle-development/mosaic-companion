@@ -29,6 +29,8 @@ export interface MigrationReport {
   unreadable: string[];
   /** Secrets that could not be written to the store. They stay too. */
   failed: string[];
+  /** Secrets this release deliberately leaves where they are. See DEFERRED_NAMES. */
+  deferred: string[];
   skipped?: string;
 }
 
@@ -45,7 +47,7 @@ export function agentKeyId(agentId: string | number): string {
  * never be migrated over the top of something.
  */
 export function migrateAgentKeys(): MigrationReport {
-  const report: MigrationReport = { moved: 0, alreadyDone: 0, unreadable: [], failed: [] };
+  const report: MigrationReport = { moved: 0, alreadyDone: 0, unreadable: [], failed: [], deferred: [] };
 
   if (status() !== "unlocked") {
     report.skipped = "the store is not unlocked";
@@ -167,6 +169,29 @@ export function envWorthProtecting(env: Record<string, unknown>): boolean {
 }
 
 /**
+ * Names whose migration waits for the release that can move them properly.
+ *
+ * Only the wallet key, and the reason is that moving it here would be worse
+ * than leaving it. The node-tools adapter decrypts the wallet and writes this
+ * into its server's environment on every launch, BEFORE the store starts — so
+ * a copy taken into the store is replaced by plaintext at the next start and
+ * protects nothing that lasts. What the copy does do is land under a kind the
+ * store will reveal on request, where a `wallet-key` entry is revealable only
+ * behind a flag of its own. Found by review 2026-12-03.
+ *
+ * So the map stays in the config file, which is owner-only as of this release,
+ * and a second copy is not made. Ending it properly means the adapter not
+ * persisting the key at all, which is the wallet work and needs a signing path
+ * to test against.
+ */
+const DEFERRED_NAMES = new Set(["WALLET_PRIVATE_KEY"]);
+
+/** Does this map hold something this release has decided not to move? */
+export function envMigrationDeferred(env: Record<string, unknown>): boolean {
+  return Object.keys(env).some((name) => DEFERRED_NAMES.has(name));
+}
+
+/**
  * Move MCP server secrets into the store: the API key, and the whole `env` map
  * as one JSON entry.
  *
@@ -178,7 +203,7 @@ export function envWorthProtecting(env: Record<string, unknown>): boolean {
  * launch on its own.
  */
 export function migrateMcpSecrets(): MigrationReport {
-  const report: MigrationReport = { moved: 0, alreadyDone: 0, unreadable: [], failed: [] };
+  const report: MigrationReport = { moved: 0, alreadyDone: 0, unreadable: [], failed: [], deferred: [] };
 
   if (status() !== "unlocked") {
     report.skipped = "the store is not unlocked";
@@ -213,6 +238,8 @@ export function migrateMcpSecrets(): MigrationReport {
       // no map in it to move. Neither is overwritten.
       if (isStoreReference(plugin.env)) report.alreadyDone += 1;
       else report.unreadable.push(`${plugin.id}:env`);
+    } else if (plugin.env && envMigrationDeferred(plugin.env)) {
+      report.deferred.push(`${plugin.id}:env`);
     } else if (plugin.env && envWorthProtecting(plugin.env)) {
       const id = mcpEnvId(plugin.id);
       if (store(id, encodeEnvEntry(plugin.env))) references.env = referenceFor(id);
