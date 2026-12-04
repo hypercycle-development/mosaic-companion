@@ -303,40 +303,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
     ...(settingsTab ? [settingsTab] : []),
   ];
 
-  // --- UI State for New Sections ---
-  const [aiContexts, setAiContexts] = useState([
-    {
-      id: "rag",
-      label: "Local Neural Index",
-      icon: Database,
-      active: true,
-      description:
-        "Local Neural Index — local document memory for agents (preview)",
-    },
-    {
-      id: "files",
-      label: "File System Bridge",
-      icon: FileText,
-      active: false,
-      description: "File System Bridge — let agents read local files (preview)",
-    },
-    {
-      id: "screen",
-      label: "Visual Cortex",
-      icon: Monitor,
-      active: false,
-      description: "Visual Cortex — let agents see your screen (preview)",
-    },
-  ]);
-
-  const toggleContext = (id: string) => {
-    setAiContexts((prev) =>
-      prev.map((ctx) =>
-        ctx.id === id ? { ...ctx, active: !ctx.active } : ctx,
-      ),
-    );
-  };
-
   const activeNodes = nodes.filter((n) => n.isActive);
 
   const activeAgents = aiAgents.filter((a) => a.isActive);
@@ -507,60 +473,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        {/* 3. AI Context / Neural Bridges */}
-        <div className="space-y-2 px-3">
-          <div className="px-3 mb-2 flex items-center justify-between text-[10px] font-bold text-gray-600 uppercase tracking-widest">
-            <span>
-              Neural Bridges{" "}
-              <span className="normal-case font-medium text-gray-700">
-                (preview)
-              </span>
-            </span>
-            <Cpu size={12} />
-          </div>
-
-          {aiContexts.map((ctx) => (
-            <div
-              key={ctx.id}
-              className="w-full flex items-center px-3 py-2.5 rounded-lg relative group cursor-pointer hover-surface-accent transition-colors"
-              onClick={() => toggleContext(ctx.id)}
-              title={ctx.description}
-            >
-              <ctx.icon
-                className={`size-4 transition-colors mr-3 ${
-                  ctx.active ? "text-gray-100" : "text-gray-600"
-                }`}
-              />
-
-              <div className="flex-1 flex items-center justify-between">
-                <span
-                  className={`text-sm ${
-                    ctx.active ? "text-gray-200" : "text-gray-500"
-                  }`}
-                >
-                  {ctx.label}
-                </span>
-
-                {/* Techy Toggle */}
-                <div
-                  className={`w-8 h-1.5 rounded-full transition-colors duration-200 relative ${
-                    ctx.active ? "bg-indigo-900" : "bg-gray-800"
-                  }`}
-                >
-                  <div
-                    className={`absolute -top-1 w-3.5 h-3.5 rounded-full shadow-sm transition-all duration-200 ${
-                      ctx.active
-                        ? "left-[18px] bg-indigo-500 glow-primary"
-                        : "left-0 bg-gray-600"
-                    }`}
-                  />
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {/* 4. Hypercycle Grid - Nodes */}
+        {/* 3. Hypercycle Grid - Nodes */}
         <div className="space-y-2 px-3">
           <div className="px-3 mb-2 flex items-center justify-between text-[10px] font-bold text-gray-600 uppercase tracking-widest">
             <span>Hypercycle Grid</span>
