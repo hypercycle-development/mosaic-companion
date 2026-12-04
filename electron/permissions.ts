@@ -46,11 +46,19 @@ const DEVICE = { video: "camera", audio: "microphone" } as const;
 const allowedThisLaunch = new Set<string>();
 
 /**
- * `<addonId>:<mediaType>` pairs refused since launch, by the user or by the
- * operating system. Held for the same span as an allowance, so that "no" lasts
- * as long as "yes" does.
+ * Questions refused since launch, by the user or by the operating system, held
+ * for the same span as an allowance so that "no" lasts as long as "yes" does.
+ *
+ * Keyed on the whole question — `<addonId>:camera+microphone` — rather than on
+ * each device in it, so declining a combined request does not also answer a
+ * narrower one the page has not asked yet.
  */
 const refusedThisLaunch = new Set<string>();
+
+/** The key both the refusal set and the one-dialog-at-a-time map use. */
+function refusalKey(addonId: string, mediaTypes: Array<"video" | "audio">): string {
+  return `${addonId}:${mediaTypes.map((t) => DEVICE[t]).join("+")}`;
+}
 
 /** One dialog per add-on and device set, shared by everyone waiting on it. */
 const inFlight = new Map<string, Promise<boolean>>();
@@ -125,14 +133,22 @@ async function requestAddonMedia(
   // getUserMedia in a loop could raise the dialog again and again — a page the
   // user has just said no to being able to keep asking is the shape of a
   // consent dialog nobody reads. Found by review 2026-12-03.
-  if (mediaTypes.some((t) => refusedThisLaunch.has(`${addonId}:${t}`))) return false;
+  //
+  // KEYED ON THE WHOLE QUESTION, not on each device in it. Recording a refusal
+  // of "camera and microphone" against each separately then blocked a later
+  // camera-only request for the rest of the launch, silently and with no
+  // dialog — a second review pass the same day found that, and it is the same
+  // fault as the one above wearing the opposite sign. "No" now binds the
+  // question it was asked about.
+  const asked = refusalKey(addonId, mediaTypes);
+  if (refusedThisLaunch.has(asked)) return false;
 
   if (!mediaTypes.every((t) => allowedThisLaunch.has(`${addonId}:${t}`))) {
     const name = getLiveManifest(addonId)?.name ?? addonId;
     // One dialog at a time per add-on. Two getUserMedia calls before the first
     // is answered used to raise two dialogs for the same question; the second
     // caller now waits on the first answer and is bound by it.
-    const key = `${addonId}:${devices.join("+")}`;
+    const key = asked;
     let pending = inFlight.get(key);
     if (!pending) {
       pending = dialog
@@ -150,7 +166,7 @@ async function requestAddonMedia(
     }
     const allowed = await pending;
     if (!allowed) {
-      for (const t of mediaTypes) refusedThisLaunch.add(`${addonId}:${t}`);
+      refusedThisLaunch.add(asked);
       return false;
     }
   }
@@ -162,7 +178,7 @@ async function requestAddonMedia(
     // — the app saying yes about a device it had been told it could not have.
     for (const d of devices) {
       if (!(await systemPreferences.askForMediaAccess(d))) {
-        for (const t of mediaTypes) refusedThisLaunch.add(`${addonId}:${t}`);
+        refusedThisLaunch.add(asked);
         return false;
       }
     }
