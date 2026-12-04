@@ -430,6 +430,14 @@ export const GrantsPage: React.FC = () => {
   useEffect(() => {
     void load();
     void loadCandidates();
+    // A pick is held in the main process until it is granted or abandoned, and
+    // leaving this screen is abandoning it. Without this, switching tabs
+    // without pressing Cancel left a chosen path grantable with no picker on
+    // screen to show which one — the state the one-pick-at-a-time rule exists
+    // to prevent. Found by review 2026-12-03.
+    return () => {
+      void window.electronAPI?.grants?.forgetPick?.();
+    };
   }, [load, loadCandidates]);
 
   const nameOf = useCallback(

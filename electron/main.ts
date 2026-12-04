@@ -73,6 +73,7 @@ import { closeTurn, closeTurnsForSender, openTurn } from "./turns";
 import { loadGrants } from "./grants";
 import { forgetPicksForSender, registerGrantsIpc } from "./grants/surface";
 import { startKeystore } from "./keystore/startup";
+import { migrateAgentKeys } from "./keystore/migrate";
 import { registerKeystoreIpc } from "./keystore/ipc";
 import { lock as lockKeystore } from "./keystore/store";
 import { ADDON_SCHEME_PRIVILEGE, registerAddonProtocolHandler } from "./addons/protocol";
@@ -935,6 +936,9 @@ ipcMain.handle("ai-agents:add", async (_event: IpcMainInvokeEvent, agent: AIAgen
     const agents = readAgentsStored();
     agents.push(agent);
     writeAgents(agents);
+    // Same reason as the update handler below: a key arriving as plaintext
+    // goes into the store now rather than at the next launch.
+    migrateAgentKeys();
     const agentPath = path.join(agentsHistoryPath, agent.id.toString());
     fs.mkdirSync(agentPath, { recursive: true });
     return { success: true };
@@ -958,6 +962,14 @@ ipcMain.handle("ai-agents:update", async (_event: IpcMainInvokeEvent, id: string
     if (err) return { success: false, error: err };
     agents[index] = merged;
     writeAgents(agents);
+    // A key that lives in the store belongs back in the store. Editing one in
+    // the Agents screen sends plaintext, which `writeAgents` encrypts the old
+    // way — replacing the `sec:v1:` reference and leaving the store holding an
+    // orphan until the next launch, or on a machine with no keychain leaving
+    // the key in the clear meanwhile. Migration is additive and idempotent, so
+    // running it here closes that window to the length of one write. Found by
+    // review 2026-12-03.
+    migrateAgentKeys();
     return { success: true };
   } catch (error) {
     return { success: false, error: getErrorMessage(error) };

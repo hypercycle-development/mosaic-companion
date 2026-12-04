@@ -43,6 +43,7 @@ import { migrateSecrets } from "./migrate";
 import { createProtectedStore, needsPassphraseToStart } from "./startup";
 import { readAgentsStored } from "../agents";
 import { pluginManagerInstance } from "../integrations/mcp/plugin";
+import { writeFileAtomic } from "../utils/atomicWrite";
 
 function isMainFrameOfMainWindow(event: IpcMainInvokeEvent, mainWindow: BrowserWindow | null): boolean {
   if (!mainWindow || mainWindow.isDestroyed()) return false;
@@ -264,7 +265,12 @@ export function registerKeystoreIpc(getMainWindow: () => BrowserWindow | null): 
     if (chosen.canceled || !chosen.filePath) return { ok: false, cancelled: true };
 
     try {
-      fs.writeFileSync(chosen.filePath, exported.contents, { mode: 0o600 });
+      // Atomic, and owner-only even when replacing a file that already exists.
+      // `writeFileSync`'s mode applies on creation only, so exporting over an
+      // older backup kept whatever mode that one had — and a backup is the one
+      // file in this system that holds every secret at once. Found by review
+      // 2026-12-03.
+      writeFileAtomic(chosen.filePath, exported.contents);
     } catch (error) {
       return { ok: false, reason: getErrorMessage(error) };
     }
