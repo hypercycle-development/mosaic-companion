@@ -1,23 +1,23 @@
 {
-  "version": "0.1.13",
-  "releaseDate": "2026-10-08",
+  "version": "0.1.14",
+  "releaseDate": "2026-12-04",
   "downloadUrl": "https://releases.hyperpg.site/mosaic/",
   "downloads": {
     "windows": {
-      "x64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.13/mosaic-companion-0.1.13-Setup.exe"
+      "x64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.14/mosaic-companion-0.1.14-Setup.exe"
     },
     "macos": {
-      "x64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.13/mosaic-companion-0.1.13-x64.dmg",
-      "arm64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.13/mosaic-companion-0.1.13-arm64.dmg"
+      "x64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.14/mosaic-companion-0.1.14-x64.dmg",
+      "arm64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.14/mosaic-companion-0.1.14-arm64.dmg"
     },
     "linux": {
       "deb": {
-        "x64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.13/mosaic-companion_0.1.13_amd64.deb",
-        "arm64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.13/mosaic-companion_0.1.13_arm64.deb"
+        "x64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.14/mosaic-companion_0.1.14_amd64.deb",
+        "arm64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.14/mosaic-companion_0.1.14_arm64.deb"
       },
       "appimage": {
-        "x64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.13/mosaic-companion-0.1.13-x64.AppImage",
-        "arm64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.13/mosaic-companion-0.1.13-arm64.AppImage"
+        "x64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.14/mosaic-companion-0.1.14-x64.AppImage",
+        "arm64": "https://github.com/hypercycle-development/mosaic-companion/releases/download/v0.1.14/mosaic-companion-0.1.14-arm64.AppImage"
       }
     }
   }
