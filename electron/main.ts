@@ -969,7 +969,11 @@ ipcMain.handle("ai-agents:update", async (_event: IpcMainInvokeEvent, id: string
     // the key in the clear meanwhile. Migration is additive and idempotent, so
     // running it here closes that window to the length of one write. Found by
     // review 2026-12-03.
-    migrateAgentKeys();
+    //
+    // Only when a key actually arrived. The screen sends an update per
+    // keystroke, and without this test renaming an agent cost a store write,
+    // an fsync and a second rewrite of the agents file per character.
+    if (typeof updates.apiKey === "string" && updates.apiKey !== "") migrateAgentKeys();
     return { success: true };
   } catch (error) {
     return { success: false, error: getErrorMessage(error) };

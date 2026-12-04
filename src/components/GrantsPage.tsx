@@ -430,14 +430,16 @@ export const GrantsPage: React.FC = () => {
   useEffect(() => {
     void load();
     void loadCandidates();
-    // A pick is held in the main process until it is granted or abandoned, and
-    // leaving this screen is abandoning it. Without this, switching tabs
-    // without pressing Cancel left a chosen path grantable with no picker on
-    // screen to show which one — the state the one-pick-at-a-time rule exists
-    // to prevent. Found by review 2026-12-03.
-    return () => {
-      void window.electronAPI?.grants?.forgetPick?.();
-    };
+    // NO UNMOUNT CLEANUP HERE, deliberately, and this is the second attempt.
+    // Dropping the pick when this screen unmounts looks right and is not: every
+    // tab's content stays mounted and inactive ones are hidden with CSS, so it
+    // never fires on switching tabs — the case it was written for — and it DOES
+    // fire on closing an Access tab, where the pick is keyed by sender and so
+    // shared with any other Access tab, cancelling a grant in progress there.
+    // Found by review 2026-12-03, after the first attempt shipped the comment
+    // rather than the behaviour. The main process already forgets a pick on
+    // navigation and on destroy; the rest waits for a signal that means what
+    // this one appeared to.
   }, [load, loadCandidates]);
 
   const nameOf = useCallback(

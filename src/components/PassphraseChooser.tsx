@@ -168,7 +168,7 @@ export const PassphraseChooser: React.FC<Props> = ({ onReady, consequence }) => 
           weakest offered here". */}
       <p className="text-[11px] text-gray-600">
         {suggestion
-          ? `About ${suggestion.bits} bits — ${strengthWords(suggestion.bits, kind)}. `
+          ? `About ${suggestion.bits} bits — ${strengthWords(suggestion.bits, suggestion.kind)}. `
           : ""}
         Not a wallet recovery phrase: it opens your stored keys and nothing else.
       </p>
