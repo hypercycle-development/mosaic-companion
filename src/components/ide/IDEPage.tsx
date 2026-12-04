@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "react-toastify";
 import {
   PanelLeftClose,
   PanelLeftOpen,
@@ -107,7 +108,13 @@ export default function IDEPage({ url }: IDEPageProps) {
     const result = await window.electronAPI.ide.fs.openFolder();
     if (result.success && result.path) {
       setProjectPath(result.path);
+      return;
     }
+    // A refused folder has a reason worth reading: the main process names the
+    // rule and the setting that changes it. Dropping it on the floor left the
+    // dialog closing with nothing said, which is the outcome naming the rule
+    // was supposed to avoid. Cancelling says "Cancelled" and needs no toast.
+    if (result.error && result.error !== "Cancelled") toast.error(result.error);
   }, [setProjectPath]);
 
   const activeFile = openFiles.find((f) => f.path === activeFilePath) ?? null;

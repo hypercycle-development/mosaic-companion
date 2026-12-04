@@ -171,6 +171,10 @@ export const PERMISSION_VOCABULARY: readonly string[] = [
   "buckets:publish",
   "media:camera",
   "media:microphone",
+  // The declaration half of folder grants. It unlocks nothing on its own: an
+  // addon holding it reads a folder only once the user has granted that folder
+  // to it on the Access screen, and the grant is re-checked on every call.
+  "folders:read",
 ];
 
 /** The permission each kind of capture (Electron's `mediaTypes`) needs. */

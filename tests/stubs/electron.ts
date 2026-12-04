@@ -214,12 +214,6 @@ export function makeWebContents(type: "window" | "webview" = "window"): WebConte
 // they only have to be present and harmless.
 // =============================================================================
 
-export const ipcMain = {
-  handle(_channel: string, _listener: (...args: any[]) => any): void {},
-  on(_channel: string, _listener: (...args: any[]) => any): void {},
-  removeHandler(_channel: string): void {},
-};
-
 export const protocol = {
   handle(_scheme: string, _handler: (...args: any[]) => any): void {},
   registerSchemesAsPrivileged(_schemes: unknown[]): void {},
@@ -231,21 +225,9 @@ export const net = {
   },
 };
 
-export const dialog = {
-  showMessageBox(_options: unknown): Promise<{ response: number }> {
-    throw new Error("stub dialog.showMessageBox: not available in tests");
-  },
-};
-
 export const systemPreferences = {
   askForMediaAccess(_device: string): Promise<boolean> {
     throw new Error("stub systemPreferences.askForMediaAccess: not available in tests");
-  },
-};
-
-export const BrowserWindow = {
-  getAllWindows(): unknown[] {
-    return [];
   },
 };
 
@@ -261,4 +243,130 @@ export function resetSafeStorage(): void {
  */
 export function enableStubRoundTrip(): void {
   safeStorage.decryptString = decryptStub;
+}
+
+// =============================================================================
+// ipcMain
+// =============================================================================
+
+/**
+ * Enough of `ipcMain` to capture a module's handlers and call them with a
+ * chosen sender, which is the only way to test a handler that decides anything
+ * from `event.sender.id`.
+ *
+ * The event this stub passes carries `sender.id` and nothing else — a handler
+ * that reaches for more of `IpcMainInvokeEvent` will fail here, which is the
+ * intended signal rather than a gap in the stub.
+ */
+export interface IpcInvokeEventStub {
+  sender: { id: number };
+}
+
+type IpcInvokeHandler = (event: IpcInvokeEventStub, ...args: never[]) => unknown;
+
+const ipcHandlers = new Map<string, IpcInvokeHandler>();
+
+export const ipcMain = {
+  handle(channel: string, handler: IpcInvokeHandler): void {
+    ipcHandlers.set(channel, handler);
+  },
+  handleOnce(channel: string, handler: IpcInvokeHandler): void {
+    ipcHandlers.set(channel, handler);
+  },
+  removeHandler(channel: string): void {
+    ipcHandlers.delete(channel);
+  },
+  on(): void {},
+  removeAllListeners(): void {},
+};
+
+/** Call a captured handler as `senderId` would have. Throws if nothing registered it. */
+export function invokeIpc(channel: string, senderId: number, ...args: unknown[]): unknown {
+  const handler = ipcHandlers.get(channel);
+  if (!handler) {
+    throw new Error(`ipcMain stub: no handler registered for "${channel}"`);
+  }
+  return handler({ sender: { id: senderId } }, ...(args as never[]));
+}
+
+/**
+ * As `invokeIpc`, but the caller supplies the whole event. Needed by handlers
+ * that compare `event.sender` against a window's `webContents` by identity, or
+ * check `event.senderFrame` — neither of which a sender id can express.
+ */
+export function invokeIpcWithEvent(channel: string, event: unknown, ...args: unknown[]): unknown {
+  const handler = ipcHandlers.get(channel);
+  if (!handler) {
+    throw new Error(`ipcMain stub: no handler registered for "${channel}"`);
+  }
+  return handler(event as IpcInvokeEventStub, ...(args as never[]));
+}
+
+export function resetIpcMain(): void {
+  ipcHandlers.clear();
+}
+
+// =============================================================================
+// BrowserWindow and dialog
+// =============================================================================
+
+/**
+ * Enough of a window for a handler that checks whether a message came from the
+ * main window's main frame. A test builds one, then invokes with an event that
+ * either carries that `webContents` or does not.
+ */
+export interface BrowserWindowStub {
+  webContents: { id: number; mainFrame: unknown };
+  isDestroyed(): boolean;
+}
+
+export function makeWindowStub(id: number): BrowserWindowStub {
+  return {
+    webContents: { id, mainFrame: { name: "main" } },
+    isDestroyed: () => false,
+  };
+}
+
+/** Present so a named import resolves; nothing here constructs one. */
+export const BrowserWindow = {
+  getAllWindows: (): BrowserWindowStub[] => [],
+};
+
+export interface OpenDialogResultStub {
+  canceled: boolean;
+  filePaths: string[];
+}
+
+/**
+ * Mutable on purpose, like `safeStorage`. The default is a cancelled picker, so
+ * a test that means "the user chose a folder" has to say so rather than passing
+ * by accident.
+ */
+export const dialog = {
+  showOpenDialog: async (): Promise<OpenDialogResultStub> => ({ canceled: true, filePaths: [] }),
+  showSaveDialog: async (): Promise<{ canceled: boolean; filePath?: string }> => ({
+    canceled: true,
+    filePath: undefined,
+  }),
+  // Defaults to the cancel button: a test meaning "the user agreed" says so.
+  showMessageBox: async (): Promise<{ response: number }> => ({ response: 1 }),
+};
+
+export function setOpenDialogResult(result: OpenDialogResultStub): void {
+  dialog.showOpenDialog = async () => result;
+}
+
+export function resetDialog(): void {
+  dialog.showOpenDialog = async () => ({ canceled: true, filePaths: [] });
+  dialog.showSaveDialog = async () => ({ canceled: true, filePath: undefined });
+  dialog.showMessageBox = async () => ({ response: 1 });
+}
+
+export function setSaveDialogResult(result: { canceled: boolean; filePath?: string }): void {
+  dialog.showSaveDialog = async () => result;
+}
+
+/** 0 is the first button. The default refuses, so a test must opt in. */
+export function setMessageBoxResponse(response: number): void {
+  dialog.showMessageBox = async () => ({ response });
 }

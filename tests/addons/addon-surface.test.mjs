@@ -132,8 +132,14 @@ check("no version appeared after the version being described", () => {
   const late = [];
   for (const [ns, spec] of Object.entries(surface.api.namespaces)) {
     for (const [method, m] of Object.entries(spec.methods)) {
-      if (!m.since) late.push(`${ns}.${method} has no since`);
-      else if (cmp(m.since, app) > 0) late.push(`${ns}.${method} since ${m.since} > app ${app}`);
+      // NO `since` MEANS NOT RELEASED YET, which is the ordinary state of a
+      // method on the branch that adds it: `since` is walked out of release
+      // tags, and a method no tag contains has nothing to find. Treating that
+      // as an error made this check RED FOR EVERY NEW METHOD until a release
+      // went out, and a gate nobody can keep green is a gate people learn to
+      // skip. What it is for is the ordering below.
+      if (!m.since) continue;
+      if (cmp(m.since, app) > 0) late.push(`${ns}.${method} since ${m.since} > app ${app}`);
       else if (cmp(m.since, surface.sinceHorizon) < 0) late.push(`${ns}.${method} since ${m.since} predates the horizon`);
     }
   }

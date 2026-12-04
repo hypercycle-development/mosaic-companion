@@ -9,7 +9,9 @@
  * - Auto-registering IPC handlers for the renderer
  */
 
+import crypto from "crypto";
 import { ipcMain } from "electron";
+import { resolveTurn } from "../../turns";
 import type {
   ToolModule,
   ToolResult,
@@ -18,6 +20,71 @@ import type {
   SerializedActionPattern,
   ExecutionContext,
 } from "./types";
+
+// =============================================================================
+// Turn resolution (agent attribution)
+// =============================================================================
+
+/**
+ * Refusal for a `turnHandle` that does not resolve.
+ *
+ * It used to matter that this sentence avoid the substring "not found":
+ * `executeToolCall` read that as "no such module here" and retried the call
+ * against MCP. It no longer does — it routes by the module and server lists it
+ * holds, and reads `reason` rather than the sentence — so the wording here is
+ * free. Keep it clear for the model that receives it rather than for a parser.
+ */
+const UNRESOLVED_TURN_ERROR =
+  "Tool call refused: its turn is expired, closed, or was opened by another window.";
+
+/** `sha256(handle)`, truncated — identifies the turn without carrying the handle. */
+function turnLabel(handle: string): string {
+  return crypto.createHash("sha256").update(handle).digest("hex").slice(0, 16);
+}
+
+/** Either the context a tool handler should see, or a refusal to return to the caller. */
+export type ResolvedContext =
+  | { ok: true; context: ExecutionContext | undefined }
+  | { ok: false; error: string };
+
+/**
+ * Turns the context an IPC message carried into the context tool handlers see.
+ *
+ * `resolvedAgentId` and `turnId` are dropped whatever arrived in them, then
+ * rewritten from the turn. A handle that is present and does not resolve is a
+ * refusal, not a fall-through: a stale or foreign handle must not be treated
+ * as "no handle", or presenting a dead one would buy unattributed execution.
+ * No handle at all leaves both fields undefined and `agentId` untouched.
+ */
+export function resolveExecutionContext(
+  context: ExecutionContext | undefined,
+  senderId: number,
+): ResolvedContext {
+  if (!context) return { ok: true, context: undefined };
+
+  // Destructured out, never copied forward — these two are main-process-only.
+  const { resolvedAgentId: _rejected, turnId: _alsoRejected, ...fromCaller } = context;
+  const sanitized: ExecutionContext = { ...fromCaller };
+
+  // `== null` so an explicit `turnHandle: null` counts as absent; anything
+  // else present-but-unresolvable is refused below.
+  if (sanitized.turnHandle == null) {
+    delete sanitized.turnHandle;
+    return { ok: true, context: sanitized };
+  }
+
+  const turn = resolveTurn(sanitized.turnHandle, senderId);
+  if (!turn) return { ok: false, error: UNRESOLVED_TURN_ERROR };
+
+  // The handle does not travel past this point. Tool handlers — including
+  // MCP-bridged and WASM modules — read `resolvedAgentId`/`turnId`; handing
+  // them a live handle as well would put a replayable one in reach of
+  // whatever a module does with its context.
+  delete sanitized.turnHandle;
+  sanitized.resolvedAgentId = turn.agentId;
+  sanitized.turnId = turnLabel(turn.handle);
+  return { ok: true, context: sanitized };
+}
 
 export class ToolRegistry {
   private modules: Map<string, ToolModule> = new Map();
@@ -108,7 +175,7 @@ export class ToolRegistry {
     const mod = this.modules.get(moduleName);
     if (!mod) {
       console.log(`[ToolRegistry] Module "${moduleName}" not found. Available: [${Array.from(this.modules.keys()).join(", ")}]`);
-      return { success: false, error: `Module "${moduleName}" not found` };
+      return { success: false, error: `Module "${moduleName}" not found`, reason: "no-such-module" };
     }
 
     const tool = mod.tools.find((t) => t.name === toolName);
@@ -116,6 +183,7 @@ export class ToolRegistry {
       return {
         success: false,
         error: `Tool "${toolName}" not found in module "${moduleName}"`,
+        reason: "no-such-tool",
       };
     }
 
@@ -226,8 +294,17 @@ export class ToolRegistry {
   private registerIPCHandlers(): void {
     ipcMain.handle(
       "tools:execute",
-      async (_e, fullName: string, args: Record<string, unknown>, context?: ExecutionContext) => {
-        return this.executeTool(fullName, args, context);
+      async (event, fullName: string, args: Record<string, unknown>, context?: ExecutionContext) => {
+        // `event.sender.id` is the only sender identity there is — the message
+        // body cannot be asked who sent it.
+        const resolved = resolveExecutionContext(context, event.sender.id);
+        // `=== false`, not `!resolved.ok`: this project's tsconfig has
+        // strictNullChecks off, and truthiness alone does not narrow the union.
+        if (resolved.ok === false) {
+          console.warn(`[ToolRegistry] Refused "${fullName}": ${resolved.error}`);
+          return { success: false, error: resolved.error };
+        }
+        return this.executeTool(fullName, args, resolved.context);
       },
     );
 
