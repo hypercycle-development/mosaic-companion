@@ -12,6 +12,8 @@ const MAX_RUNTIME_MS = 10 * 60 * 1000;
 const MAX_OUTPUT_CHARS = 64 * 1024;
 const MAX_ARGUMENTS = 64;
 const MAX_ARGUMENT_LENGTH = 4096;
+/** Guard: a read_output poll streak must span at least this long before escalating to a blocking wait. */
+const ESCALATE_MIN_SPAN_MS = 3000;
 
 const EXECUTABLES: Record<string, string> = {
   npm: path.join(os.homedir(), ".nvm/versions/node/v20.20.2/bin/npm"),
@@ -32,6 +34,10 @@ interface ProcessRecord {
   startedAt: number;
   timer: ReturnType<typeof setTimeout>;
   killTimer?: ReturnType<typeof setTimeout>;
+  /** Tool-layer guard: consecutive identical read_output calls (same output length) while running. */
+  readStreak?: number;
+  lastReadOutputLen?: number;
+  readStreakStartedAt?: number;
 }
 
 const processes = new Map<string, ProcessRecord>();
@@ -250,6 +256,40 @@ async function readOutput(args: Record<string, unknown>, context?: ExecutionCont
     return failure("FORBIDDEN", "Process not found or not owned by this agent");
   }
 
+  // Tool-layer guard: an agent that polls read_output on a still-running
+  // process whose output is unchanged is often stuck in a loop. Escalate to
+  // the existing wait_for_process blocking logic once the poll is both
+  // repeated (3+ identical reads) and sustained (the streak spans >= 3s).
+  // The sustained span keeps slow-starting processes safe: the existing test
+  // suite polls at 100ms intervals and breaks as soon as expected output
+  // appears, so its reads can repeat but never span 3s on a healthy process.
+  // The streak resets whenever new output arrives, so polling a process that
+  // is actively producing output never escalates. Exited processes never wait.
+  if (record.status === "running") {
+    const now = Date.now();
+    const outputLen = record.output.length;
+    if (record.lastReadOutputLen === outputLen) {
+      record.readStreak = (record.readStreak ?? 0) + 1;
+    } else {
+      record.readStreak = 1;
+      record.lastReadOutputLen = outputLen;
+      record.readStreakStartedAt = now;
+    }
+    if (
+      (record.readStreak ?? 0) >= 3 &&
+      now - (record.readStreakStartedAt ?? now) >= ESCALATE_MIN_SPAN_MS
+    ) {
+      record.readStreak = 0;
+      record.lastReadOutputLen = undefined;
+      record.readStreakStartedAt = undefined;
+      return await awaitExit(record);
+    }
+  } else {
+    record.readStreak = 0;
+    record.lastReadOutputLen = undefined;
+    record.readStreakStartedAt = undefined;
+  }
+
   return {
     success: true,
     data: {
@@ -261,6 +301,52 @@ async function readOutput(args: Record<string, unknown>, context?: ExecutionCont
       elapsedMs: Date.now() - record.startedAt,
     },
   };
+}
+
+const WAIT_POLL_INTERVAL_MS = 250;
+const WAIT_CALL_TIMEOUT_MS = 9 * 60 * 1000;
+
+/**
+ * Blocks until the process exits or the per-call cap is reached. Shared by
+ * wait_for_process and the read_output escalation guard. Safe because tool
+ * calls have no host-level timeout; the caller can simply invoke this again
+ * to keep waiting for long-running processes.
+ */
+async function awaitExit(record: ProcessRecord): Promise<ToolResult> {
+  const deadline = Date.now() + WAIT_CALL_TIMEOUT_MS;
+  while (record.status === "running" && Date.now() < deadline) {
+    await new Promise<void>((resolve) => setTimeout(resolve, WAIT_POLL_INTERVAL_MS));
+  }
+
+  return {
+    success: true,
+    data: {
+      processId: record.id,
+      status: record.status,
+      output: record.output,
+      truncated: record.truncated,
+      exitCode: record.exitCode,
+      elapsedMs: Date.now() - record.startedAt,
+    },
+  };
+}
+
+async function waitForProcess(args: Record<string, unknown>, context?: ExecutionContext): Promise<ToolResult> {
+  const agentId = getAgentId(context);
+  if (!agentId) return failure("FORBIDDEN", "An authorized agent is required");
+  if (!isTerminalAccessEnabled(agentId)) {
+    return failure("FORBIDDEN", "Terminal access is disabled for this agent (enable it in AI settings)");
+  }
+
+  const id = args.processId;
+  if (typeof id !== "string") return failure("INVALID_REQUEST", "processId is required");
+
+  const record = processes.get(id);
+  if (!record || record.agentId !== agentId) {
+    return failure("FORBIDDEN", "Process not found or not owned by this agent");
+  }
+
+  return awaitExit(record);
 }
 
 async function stopProcess(args: Record<string, unknown>, context?: ExecutionContext): Promise<ToolResult> {
@@ -316,6 +402,16 @@ export class MosaicTerminalModule implements ToolModule {
       handler: readOutput,
     },
     {
+      name: "wait_for_process",
+      description: "Block until a process started by this agent exits, or up to 9 minutes; returns the same payload as read_output. Call again to keep waiting.",
+      inputSchema: {
+        type: "object",
+        properties: { processId: { type: "string" } },
+        required: ["processId"],
+      },
+      handler: waitForProcess,
+    },
+    {
       name: "stop_process",
       description: "Stop a process started by this agent.",
       inputSchema: {
@@ -334,7 +430,8 @@ export class MosaicTerminalModule implements ToolModule {
       "The working directory must be an existing path relative to Desktop.",
       "Never use shell syntax, command chaining, pipes, redirection, or shell interpreters.",
       "Keep process IDs private to the agent that started them.",
-      "Poll read_output to inspect progress and use stop_process when needed.",
+      "Use wait_for_process to block until a process exits (9-minute cap per call; call again to keep waiting).",
+      "Use read_output to peek at current output and stop_process to stop a running process.",
       "Processes have a 10-minute runtime limit and output is capped at 64 KiB.",
       "Desktop path validation is not an operating-system sandbox; child processes run with the user's macOS account permissions.",
     ].join("\n");

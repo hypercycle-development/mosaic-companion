@@ -29,6 +29,7 @@
         overscroll-behavior: none;
       }
     </style>
+
     <script type="importmap">
       {
         "imports": {
@@ -44,12 +45,12 @@
         }
       }
     </script>
+    <script type="module" src="/src/index.tsx"></script>
   </head>
   <body
     class="bg-gray-100 dark:bg-gray-900 text-gray-900 dark:text-gray-100 overflow-hidden h-screen w-screen transition-colors duration-200"
   >
     <div id="root" class="h-full w-full"></div>
     <!-- Vite entry point -->
-    <script type="module" src="/src/index.tsx"></script>
   </body>
 </html>

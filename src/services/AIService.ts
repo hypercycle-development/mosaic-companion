@@ -36,7 +36,8 @@ export interface StreamedToolCall {
 
 interface StreamCallbacks {
   onToken: (token: string) => void;
-  onComplete: (fullResponse: string) => void | Promise<void>;
+  /** WP3 Scope 1: finishReason carries the SSE finish_reason ("stop" | "length" | "tool_calls" | …) when the provider sent one. */
+  onComplete: (fullResponse: string, finishReason?: string) => void | Promise<void>;
   onError: (error: Error) => void | Promise<void>;
   /** Native tool calls detected in the stream (OpenAI-compatible providers only) */
   onToolCalls?: (toolCalls: StreamedToolCall[]) => void;
@@ -342,6 +343,10 @@ export class AIService {
     let lineBuffer = "";
     const pendingToolCalls: StreamedToolCall[] = [];
 
+    // WP3 Scope 1: SSE finish_reason captured during streaming and carried
+    // through onComplete via the optional second argument.
+    let finishReason: string | null = null;
+
     const processSseLine = (rawLine: string) => {
       const line = rawLine.trim();
 
@@ -359,7 +364,17 @@ export class AIService {
             token = parsed.delta?.text || "";
           }
         } else if (provider === "openai") {
-          token = parsed.choices?.[0]?.delta?.content || "";
+          // WP3 Scope 3: reasoning_content must never leak into user-visible
+          // text or tool parsing. Only `delta.content` is treated as text;
+          // `delta.reasoning_content` is explicitly ignored.
+          const delta = parsed.choices?.[0]?.delta;
+          token = delta?.content || "";
+
+          // WP3 Scope 1: capture finish_reason from any chunk that carries it.
+          const chunkFinish = parsed.choices?.[0]?.finish_reason;
+          if (typeof chunkFinish === "string" && chunkFinish) {
+            finishReason = chunkFinish;
+          }
 
           // Accumulate native tool-call fragments across SSE events.
           const tcDeltas = parsed.choices?.[0]?.delta?.tool_calls;
@@ -429,10 +444,21 @@ export class AIService {
       }
 
       if (completedToolCalls.length > 0 && callbacks.onToolCalls) {
-        callbacks.onToolCalls(completedToolCalls);
+        // WP3 Scope 2: block tool execution when the stream was truncated by
+        // the token limit — tool calls assembled from a cut-off stream are
+        // incomplete and must not run.
+        if (finishReason === "length") {
+          console.warn(
+            "[AIService] finish_reason=\"length\": suppressing " +
+              completedToolCalls.length +
+              " potentially truncated tool call(s)."
+          );
+        } else {
+          callbacks.onToolCalls(completedToolCalls);
+        }
       }
 
-      await callbacks.onComplete(fullResponse);
+      await callbacks.onComplete(fullResponse, finishReason ?? undefined);
       return fullResponse;
     } catch (error) {
       await callbacks.onError(error as Error);

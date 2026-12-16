@@ -368,6 +368,7 @@ const web3Tools: ToolDefinition[] = [
   // =========================================================================
   {
     name: "get_wallet_address",
+    inputSchema: { type: "object", properties: {} },
     description: "Get the public address of the configured wallet (Base: 0x address, TODA: Twin URL).",
     handler: async () => {
       const network = getActiveNetwork();
@@ -731,6 +732,7 @@ const web3Tools: ToolDefinition[] = [
   // =========================================================================
   {
     name: "get_network_info",
+    inputSchema: { type: "object", properties: {} },
     description: "Get the current active network (Base mainnet, testnet, or TODA), RPC/endpoint, and chain ID.",
     handler: async () => {
       const network = getActiveNetwork();
@@ -841,6 +843,7 @@ const web3Tools: ToolDefinition[] = [
   },
   {
     name: "list_saved_wallets",
+    inputSchema: { type: "object", properties: {} },
     description: "List all saved wallet contacts.",
     handler: async () => {
       const contacts = getAddressBookContacts();
@@ -875,11 +878,13 @@ const web3Tools: ToolDefinition[] = [
   },
   {
     name: "delete-wallet",
+    inputSchema: { type: "object", properties: {} },
     description: "Delete the stored Ethereum private key.",
     handler: async () => ({ success: deleteWalletKey() }),
   },
   {
     name: "wallet-exists",
+    inputSchema: { type: "object", properties: {} },
     description: "Check if a wallet private key is stored.",
     handler: async () => ({ success: true, data: { exists: !!getWalletKey() } }),
   },

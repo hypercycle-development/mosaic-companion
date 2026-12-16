@@ -1,0 +1,238 @@
+{
+  "generatedAt": "2026-11-30T00:29:40.402Z",
+  "model": "MiniMax-M3.1-Flash",
+  "overall": "PASS",
+  "totalLiveRequests": 8,
+  "scenarios": [
+    {
+      "scenario": "E1",
+      "pass": true,
+      "finishReason": "stop",
+      "ms": 1196,
+      "liveRequests": 1,
+      "failureKind": "none",
+      "checks": [
+        {
+          "id": "http-ok",
+          "ok": true,
+          "detail": "status 200, 3 chunks, undefinedms"
+        },
+        {
+          "id": "answer-correct",
+          "ok": true,
+          "detail": "content: \"391\""
+        },
+        {
+          "id": "finish-reason-stop",
+          "ok": true,
+          "detail": "finish_reason=stop"
+        }
+      ]
+    },
+    {
+      "scenario": "E2",
+      "pass": true,
+      "finishReason": "tool_calls",
+      "ms": 1117,
+      "liveRequests": 1,
+      "failureKind": "none",
+      "checks": [
+        {
+          "id": "http-ok",
+          "ok": true,
+          "detail": "status 200, 13 chunks, undefinedms"
+        },
+        {
+          "id": "tool-call-emitted",
+          "ok": true,
+          "detail": "name=get_weather"
+        },
+        {
+          "id": "tool-name-correct",
+          "ok": true,
+          "detail": "name=get_weather"
+        },
+        {
+          "id": "tool-call-saved",
+          "ok": true,
+          "detail": "saved id=call_01a229db5934722abde869d4 args={\"city\":\"Oslo\"}"
+        }
+      ]
+    },
+    {
+      "scenario": "E3",
+      "pass": true,
+      "finishReason": "stop",
+      "ms": 751,
+      "liveRequests": 1,
+      "failureKind": "none",
+      "checks": [
+        {
+          "id": "args-validate",
+          "ok": true,
+          "detail": "args={\"city\":\"Oslo\"}"
+        },
+        {
+          "id": "final-http-ok",
+          "ok": true,
+          "detail": "status 200, 15 chunks, undefinedms"
+        },
+        {
+          "id": "answer-from-tool-output",
+          "ok": true,
+          "detail": "content: \"Right now in Oslo it's **14°C with light rain** and winds around **18 km/h**. Grab an umbrella or jacket if you're headi\""
+        },
+        {
+          "id": "no-second-tool-call",
+          "ok": true,
+          "detail": "toolCalls=0, finish=stop"
+        }
+      ]
+    },
+    {
+      "scenario": "E4",
+      "pass": true,
+      "finishReason": "tool_calls",
+      "ms": 6581,
+      "liveRequests": 2,
+      "failureKind": "none",
+      "checks": [
+        {
+          "id": "fixture-real",
+          "ok": true,
+          "detail": "fixture length=8160 (expected 8160)"
+        },
+        {
+          "id": "fixture-invalid-json",
+          "ok": true,
+          "detail": "fixture valid JSON=false (expected false: control chars + stale truncation marker)"
+        },
+        {
+          "id": "fallback-within-limit",
+          "ok": true,
+          "detail": "fallback length=8000 <= 8000"
+        },
+        {
+          "id": "fallback-single-notice",
+          "ok": true,
+          "detail": "production notice occurrences=1 (expected exactly 1)"
+        },
+        {
+          "id": "fallback-no-stale-marker-carried",
+          "ok": true,
+          "detail": "stale-fixture-marker (8000 of 11121) occurrences=0 (expected 0)"
+        },
+        {
+          "id": "fallback-starts-with-raw-cut",
+          "ok": true,
+          "detail": "fallback begins with the raw fixture cut (plain-text branch)"
+        },
+        {
+          "id": "json-input-length",
+          "ok": true,
+          "detail": "generated input length=8160 (expected exactly 8160)"
+        },
+        {
+          "id": "json-input-valid",
+          "ok": true,
+          "detail": "generated input valid JSON=true"
+        },
+        {
+          "id": "envelope-parses",
+          "ok": true,
+          "detail": "envelope JSON.parse ok"
+        },
+        {
+          "id": "envelope-truncated-flag",
+          "ok": true,
+          "detail": "truncated=true"
+        },
+        {
+          "id": "envelope-original-length",
+          "ok": true,
+          "detail": "originalLength=8160 (expected 8160)"
+        },
+        {
+          "id": "envelope-within-limit",
+          "ok": true,
+          "detail": "6258 <= 8000"
+        },
+        {
+          "id": "envelope-preview-nonempty",
+          "ok": true,
+          "detail": "preview 6000 chars"
+        },
+        {
+          "id": "envelope-preview-consistent",
+          "ok": true,
+          "detail": "preview is prefix of input and truncatedAt=6000 === preview.length=6000"
+        },
+        {
+          "id": "turn1-tool-call",
+          "ok": true,
+          "detail": "name=get_weather"
+        },
+        {
+          "id": "turn1-args-validate",
+          "ok": true,
+          "detail": "args={\"city\":\"Oslo\"}"
+        },
+        {
+          "id": "turn2-http-ok",
+          "ok": true,
+          "detail": "status 200, 46 chunks"
+        },
+        {
+          "id": "turn2-operates-on-truncated-data",
+          "ok": true,
+          "detail": "observed 1 follow-up call(s) (NOT executed): get_weather({\"city\":\"Oslo\"})"
+        }
+      ]
+    },
+    {
+      "scenario": "E5",
+      "pass": true,
+      "finishReason": "tool_calls",
+      "ms": 1524,
+      "liveRequests": 2,
+      "failureKind": "none",
+      "checks": [
+        {
+          "id": "turn1-tool-call",
+          "ok": true,
+          "detail": "name=get_weather"
+        },
+        {
+          "id": "validator-rejects",
+          "ok": true,
+          "detail": "rejected: Invalid JSON in tool arguments: Expected property name or '}' in JSON at position 1"
+        },
+        {
+          "id": "turn2-http-ok",
+          "ok": true,
+          "detail": "status 200, 13 chunks"
+        },
+        {
+          "id": "recovery-valid-args-or-explanation",
+          "ok": true,
+          "detail": "retry call name=get_weather args={\"city\":\"Oslo\"} valid=true"
+        }
+      ]
+    },
+    {
+      "scenario": "E6",
+      "pass": true,
+      "finishReason": "length",
+      "ms": 604,
+      "liveRequests": 1,
+      "failureKind": "none",
+      "checks": [
+        {
+          "id": "finish-reason-recorded",
+          "ok": true,
+          "detail": "ACTUAL finish_reason=\"length\" (max_tokens=16, tools enabled, toolCalls=0, content=\"I'll check that for you.\")"
+        }
+      ]
+    }
+  ]
+}

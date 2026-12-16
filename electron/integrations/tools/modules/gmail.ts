@@ -77,6 +77,7 @@ const gmailTools: ToolDefinition[] = [
   {
     name: "signIn",
     description: "Authenticate with Gmail via OAuth2",
+    inputSchema: { type: "object", properties: {} },
     handler: async () => {
       try {
         await authenticate();
@@ -89,6 +90,7 @@ const gmailTools: ToolDefinition[] = [
   {
     name: "signOut",
     description: "Sign out of Gmail",
+    inputSchema: { type: "object", properties: {} },
     handler: async () => {
       try {
         signOut();
@@ -101,6 +103,7 @@ const gmailTools: ToolDefinition[] = [
   {
     name: "getStatus",
     description: "Check Gmail authentication status",
+    inputSchema: { type: "object", properties: {} },
     handler: async () => {
       try {
         const authenticated = isAuthenticated();

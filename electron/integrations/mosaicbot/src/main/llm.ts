@@ -8,7 +8,7 @@
 // no renderer context.
 //
 // Usage:
-//   const reply = await callActiveLLM(prompt, systemPrompt);
+//   const reply = await callActiveLLM(prompt, systemPrompt, agentId, signal);
 //   if (!reply) // no active agent configured
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -46,21 +46,22 @@ function readAgentById(id: string): AgentConfig | null {
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /**
- * Call the first active AI agent with the given prompt.
- * Returns null (and logs a warning) when no active agent is configured.
- * The caller is responsible for falling back to HEARTBEAT_OK.
+ * Call the first active AI agent with a full message history (multi-turn).
+ * Used by the skill turn loop (agentTurn.runSkillTurn) which needs to send
+ * system + user + assistant turns, not just a single prompt string.
  */
-export async function callActiveLLM(
-  prompt: string,
+export async function callActiveLLMMessages(
+  messages: Message[],
   systemPrompt?: string,
   agentId?: string,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   const agent = agentId ? readAgentById(agentId) : readActiveAgent();
   if (!agent) {
     console.warn(
       agentId
         ? `[MosaicBot/LLM] Agent "${agentId}" not found in ai-agents.json.`
-        : "[MosaicBot/LLM] No active AI agent configured. Open Settings → AI Agents and set one as active.",
+        : `[MosaicBot/LLM] No active AI agent configured. Open Settings → AI Agents and set one as active.`,
     );
     return null;
   }
@@ -70,26 +71,51 @@ export async function callActiveLLM(
   try {
     switch (agent.provider) {
       case "claude":
-        return await callClaude(agent, [{ role: "user", content: prompt }], systemPrompt);
+        return await callClaude(agent, messages, systemPrompt, signal);
       case "openai":
       case "custom":
-        return await callOpenAI(agent, [{ role: "user", content: prompt }], systemPrompt);
+        return await callOpenAI(agent, messages, systemPrompt, signal);
       case "gemini":
-        return await callGemini(agent, [{ role: "user", content: prompt }], systemPrompt);
+        return await callGemini(agent, messages, systemPrompt, signal);
       case "ollama":
-        return await callOllama(agent, [{ role: "user", content: prompt }], systemPrompt);
+        return await callOllama(agent, messages, systemPrompt, signal);
       case "hypercycle":
         console.warn(
-          "[MosaicBot/LLM] Hypercycle provider needs token + stream steps; skipping LLM call.",
+          `[MosaicBot/LLM] Hypercycle provider needs token + stream steps; skipping LLM call.`,
         );
         return null;
       default:
         throw new Error(`Unknown provider: ${(agent as AgentConfig).provider}`);
     }
   } catch (e) {
+    // An aborted call must propagate: the caller (e.g. TaskRunner's timeout)
+    // owns the abort, and swallowing it as `null` would make the caller treat
+    // a timeout as "no agent configured" and fall back to HEARTBEAT_OK.
+    if (signal?.aborted || (e instanceof Error && e.name === "AbortError")) {
+      throw e;
+    }
     console.error(`[MosaicBot/LLM] Call failed (${agent.provider}):`, e);
     return null;
   }
+}
+
+/**
+ * Call the first active AI agent with a single prompt (convenience wrapper).
+ * Returns null (and logs a warning) when no active agent is configured.
+ * The caller is responsible for falling back to HEARTBEAT_OK.
+ */
+export async function callActiveLLM(
+  prompt: string,
+  systemPrompt?: string,
+  agentId?: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  return callActiveLLMMessages(
+    [{ role: "user", content: prompt }],
+    systemPrompt,
+    agentId,
+    signal,
+  );
 }
 
 // ── Provider implementations ──────────────────────────────────────────────────
@@ -98,6 +124,7 @@ async function callClaude(
   agent: AgentConfig,
   messages: Message[],
   systemPrompt?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
   const body: Record<string, unknown> = {
     model: agent.model,
@@ -117,6 +144,7 @@ async function callClaude(
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify(body),
+      signal,
     },
   );
 
@@ -129,6 +157,7 @@ async function callOpenAI(
   agent: AgentConfig,
   messages: Message[],
   systemPrompt?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
   const allMessages: Message[] = systemPrompt
     ? [{ role: "system", content: systemPrompt }, ...messages]
@@ -148,6 +177,7 @@ async function callOpenAI(
         temperature: agent.temperature ?? 0.7,
         messages: allMessages,
       }),
+      signal,
     },
   );
 
@@ -162,6 +192,7 @@ async function callGemini(
   agent: AgentConfig,
   messages: Message[],
   systemPrompt?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
   const baseUrl = agent.baseUrl ?? "https://generativelanguage.googleapis.com";
   const url = `${baseUrl}/v1beta/models/${agent.model}:generateContent?key=${agent.apiKey}`;
@@ -182,6 +213,7 @@ async function callGemini(
         temperature: agent.temperature ?? 0.7,
       },
     }),
+    signal,
   });
 
   if (!res.ok) throw new Error(`Gemini ${res.status}: ${await res.text()}`);
@@ -195,6 +227,7 @@ async function callOllama(
   agent: AgentConfig,
   messages: Message[],
   systemPrompt?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
   const allMessages: Message[] = systemPrompt
     ? [{ role: "system", content: systemPrompt }, ...messages]
@@ -210,6 +243,7 @@ async function callOllama(
         messages: allMessages,
         stream: false,
       }),
+      signal,
     },
   );
 

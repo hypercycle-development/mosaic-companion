@@ -155,8 +155,8 @@ export function getHypercycleBalanceCurrencyType(
 export const HYPERCYCLE_DEFAULT_AIM_MODEL = 'claude-sonnet-4-5-20250929';
 
 const LEGACY_HYPERCYCLE_PLACEHOLDER_MODELS = new Set([
-    'claude-sonnet-4-5-20250929',
-    'claude-sonnet-4-5-20250929'
+    'hypercycle-node',
+    'hypercycle_node',
 ]);
 
 /**
@@ -983,15 +983,15 @@ export async function consumeHypercycleStream(options: {
     const { url, init } = buildHypercycleStreamFetch(options);
     const resp = await fetch(url, init);
 
-    const errText = await resp.clone().text();
     if (!resp.ok) {
+        const errText = await resp.text();
         throw new Error(
             `Hypercycle stream failed (${resp.status}): ${errText || resp.statusText}`
         );
     }
 
     if (!resp.body) {
-        const t = errText;
+        const t = await resp.text();
         await options.callbacks.onComplete(t);
         return t;
     }

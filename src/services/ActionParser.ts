@@ -5,6 +5,7 @@
 
 import type { ToolUIBlock, BlockType } from "../components/tool-ui/types";
 import { MAX_BLOCK_COUNT, MAX_BLOCK_DEPTH } from "../components/tool-ui/types";
+import { isValidToolSchema } from "./toolSchema";
 
 export type ActionType = "TOOL_CALL" | "NONE";
 
@@ -256,10 +257,15 @@ export async function getOpenAITools(
   for (const server of mcpServers || []) {
     if (allowed && !allowed.has(server.name)) continue;
     for (const tool of server.tools || []) {
+      const name = toSafeToolName(server.name, tool.name);
+      if (!isValidToolSchema(tool.inputSchema)) {
+        console.warn(`[ActionParser] Skipping tool with invalid JSON schema: ${name}`);
+        continue;
+      }
       tools.push({
         type: "function",
         function: {
-          name: toSafeToolName(server.name, tool.name),
+          name,
           description: (tool.description || "").slice(0, 1000),
           parameters: sanitizeJsonSchema(tool.inputSchema),
         },
@@ -273,10 +279,15 @@ export async function getOpenAITools(
     for (const mod of modules || []) {
       if (allowed && !allowed.has(mod.name)) continue;
       for (const t of mod.tools || []) {
+        const name = toSafeToolName(mod.name, t.name);
+        if (!isValidToolSchema(t.inputSchema)) {
+          console.warn(`[ActionParser] Skipping tool with invalid JSON schema: ${name}`);
+          continue;
+        }
         tools.push({
           type: "function",
           function: {
-            name: toSafeToolName(mod.name, t.name),
+            name,
             description: (t.description || "").slice(0, 1000),
             parameters: sanitizeJsonSchema(t.inputSchema),
           },
@@ -286,7 +297,58 @@ export async function getOpenAITools(
   } catch {
     // Registry unavailable — MCP tools still work
   }
+  // TEMP: MiniMax native-tool schema diagnostics
+  const schemaDiagnostics = tools.map((tool) => {
+    const parameters = tool.function.parameters;
+    const properties =
+      parameters && typeof parameters === "object"
+        ? (parameters as Record<string, unknown>).properties
+        : undefined;
 
+    let jsonSerializable = false;
+    try {
+      JSON.parse(JSON.stringify(parameters));
+      jsonSerializable = true;
+    } catch {
+      // Diagnostic only
+    }
+
+    return {
+      name: tool.function.name,
+      hasParameters: parameters !== undefined && parameters !== null,
+      type:
+        parameters && typeof parameters === "object"
+          ? (parameters as Record<string, unknown>).type
+          : undefined,
+      propertyCount:
+        properties && typeof properties === "object"
+          ? Object.keys(properties).length
+          : -1,
+      emptyProperties:
+        !!properties &&
+        typeof properties === "object" &&
+        Object.keys(properties).length === 0,
+      jsonSerializable,
+    };
+  });
+
+  console.info("[MiniMax diagnostic] Native tool schema summary", {
+    total: schemaDiagnostics.length,
+    missingParameters: schemaDiagnostics.filter((t) => !t.hasParameters).length,
+    emptyProperties: schemaDiagnostics.filter((t) => t.emptyProperties).length,
+    notJsonSerializable: schemaDiagnostics.filter((t) => !t.jsonSerializable).length,
+  });
+  console.table(schemaDiagnostics);
+  // END TEMP diagnostic
+    console.table(
+    Object.entries(
+      tools.reduce((counts, tool) => {
+        const moduleName = tool.function.name.split("_")[0];
+        counts[moduleName] = (counts[moduleName] || 0) + 1;
+        return counts;
+      }, {} as Record<string, number>),
+    ).map(([module, count]) => ({ module, count })),
+  );
   return tools;
 }
 
@@ -294,21 +356,51 @@ export async function getOpenAITools(
  * Strip JSON-schema keywords some OpenAI-compatible providers reject
  * (e.g. Groq chokes on "$schema" and non-standard fields).
  */
-function sanitizeJsonSchema(schema: unknown): Record<string, unknown> | undefined {
-  if (!schema || typeof schema !== "object") return undefined;
+function sanitizeJsonSchema(schema: unknown): Record<string, unknown> {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+    return { type: "object", properties: {} };
+  }
+
   const clone = JSON.parse(JSON.stringify(schema));
+
+  if (!clone || typeof clone !== "object" || Array.isArray(clone)) {
+    return { type: "object", properties: {} };
+  }
+
+  if (typeof clone.type !== "string") {
+    clone.type = "object";
+  }
+
+  if (
+    !clone.properties ||
+    typeof clone.properties !== "object" ||
+    Array.isArray(clone.properties)
+  ) {
+    clone.properties = {};
+  }
+
   const clean = (node: any): void => {
     if (!node || typeof node !== "object") return;
+
     delete node["$schema"];
     delete node["$id"];
     delete node["additionalProperties"];
+
     for (const key of ["properties", "items", "anyOf", "oneOf", "allOf"]) {
       const child = node[key];
-      if (Array.isArray(child)) child.forEach(clean);
-      else if (child && typeof child === "object") Object.values(child).forEach(clean);
+
+      if (Array.isArray(child)) {
+        child.forEach(clean);
+      } else if (child && typeof child === "object") {
+        Object.values(child).forEach(clean);
+      }
     }
-    if (Array.isArray(node.required) && node.required.length === 0) delete node.required;
+
+    if (Array.isArray(node.required) && node.required.length === 0) {
+      delete node.required;
+    }
   };
+
   clean(clone);
   return clone;
 }

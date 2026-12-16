@@ -42,13 +42,9 @@ export default {
         name: 'mosaic-companion',
         executableName: 'mosaic-companion',
         icon: 'assets/icon',
-        asar: true,
-        asarUnpack: [
-            'node_modules/better-sqlite3/**',
-            'node_modules/onnxruntime-node/**',
-            'node_modules/sharp/**',
-            'node_modules/node-pty/**'
-        ],
+        asar: {
+            unpack: '**/node_modules/{better-sqlite3,onnxruntime-node,sharp,node-pty,fsevents}/**'
+        },
         ignore: [
             // Source directories (not needed in build)
             /^\/src$/,
@@ -62,6 +58,19 @@ export default {
             /^\/scripts$/,
             /^\/release$/,
             /^\/out$/,
+            /^\/out\.bak/,           // phase-B backup of out/ (2.6G) must never enter the asar
+            /^\/tmp-e2e/,
+            /^\/tmp-tdd/,
+            /^\/tmp-wpd2/,
+            /^\/asar-check/,
+            /^\/\.tmp-read/,
+            /^\/test-results$/,
+            /^\/\.playwright-mcp/,
+            // Decrypted vault cache: plaintext box contents must NEVER ship
+            // inside the asar (found packaged 2026-12: 3 boxes, 22.8 KB).
+            /^\/vault-decrypted/,
+            /^\/wp5-dump/,
+            /^\/wp5-tmp/,
             /^\/tests$/,              // Test files and test tools
             // Config and dev files
             /\.md$/,

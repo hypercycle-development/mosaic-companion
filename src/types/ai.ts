@@ -78,13 +78,13 @@ export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "system" | "tool";
   content: string;
+  /** WP3 Scope 1: native tool calls emitted by an assistant message (OpenAI-compatible providers). */
+  toolCalls?: { id: string; name: string; arguments: string }[];
   timestamp: number;
   agentId: string;
   isStreaming?: boolean;
   /** Native tool calling: id of the tool call this message answers */
   toolCallId?: string;
-  /** Native tool calling: tool calls issued in this assistant message */
-  toolCalls?: { id: string; name: string; arguments: string }[];
   /** UI blocks returned by a tool call (rendered by ToolUIRenderer) */
   uiBlocks?: ToolUIBlock[];
   /** "display" = UI was the answer (agent didn't analyze), "analyze" = agent commented */

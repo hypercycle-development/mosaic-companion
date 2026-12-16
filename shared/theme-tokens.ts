@@ -11,7 +11,7 @@
  * importable from both worlds.
  */
 
-export type ThemeKey = "light" | "dark" | "blue" | "solarized";
+export type ThemeKey = "light" | "dark" | "blue" | "solarized" | "nordic";
 
 export interface ThemeTokens {
   key: ThemeKey;
@@ -127,6 +127,33 @@ export const DEFAULT_THEMES: ThemeTokens[] = [
       selection: "rgba(38,139,210,0.18)",
       code: "#073642",
       shadow: "rgba(7, 54, 66, 0.25)",
+    },
+  },
+  {
+    key: "nordic" as ThemeKey,
+    name: "Nordic Fjord",
+    description: "Muted arctic blues with frost accents.",
+    colors: {
+      background: "#2e3440",              // polar night base
+      surface: "#3b4252",
+      surfaceAlt: "#434c5e",
+      overlay: "rgba(46, 52, 64, 0.78)",
+      border: "#4c566a",
+      borderMuted: "#434c5e",
+      text: "#eceff4",                    // snow storm
+      textMuted: "#a9b3c4",
+      primary: "#88c0d0",                 // frost blue
+      primaryStrong: "#5e81ac",
+      accent: "#b48ead",                  // aurora purple
+      accentSoft: "rgba(180, 142, 173, 0.2)",
+      muted: "#6d7887",
+      success: "#a3be8c",                 // aurora green
+      warning: "#ebcb8b",                 // aurora yellow
+      danger: "#bf616a",                  // aurora red
+      highlight: "rgba(136, 192, 208, 0.14)",
+      selection: "rgba(136, 192, 208, 0.28)",
+      code: "#d8dee9",
+      shadow: "rgba(0, 0, 0, 0.4)",
     },
   },
 ];

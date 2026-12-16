@@ -648,10 +648,10 @@ declare global {
 
     // MosaicBot agent API
     agent?: {
-      send: (text: string) => Promise<{ type: string; skill?: string; args?: string; text?: string }>;
+      send: (text: string) => Promise<{ type: string; skill?: string; args?: string; text?: string; activation?: { skill: string; args: string } }>;
       triggerHeartbeat: (agentId?: string) => Promise<{ ok: boolean }>;
       listSkills: () => Promise<Array<{ name: string; description: string }>>;
-      onMessage: (cb: (msg: { to: string; text: string; channel: string; messageId: string }) => void) => void;
+      onMessage: (cb: (msg: { to: string; text: string; channel: string; messageId: string }) => void) => () => void;
     };
 
     // MosaicBot memory API

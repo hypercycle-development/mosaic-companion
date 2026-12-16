@@ -77,3 +77,33 @@ examples/*/data/
 # The sources are committed; the bundles are regenerated on demand.
 scripts/mem-e2e-probe.cjs
 scripts/mem-vector-probe.cjs
+
+# Transient work artifacts (diagnostics, dumps, decrypted data) — never commit.
+test-results/
+.playwright-mcp/
+.tmp-read/
+asar-check/
+vault-decrypted/
+tmp-e2e/
+tmp-tdd/
+tmp-wpd2/
+wp5-dump/
+wp5-tmp/
+scripts/_tmp*
+scripts/_wp*
+scripts/wp1-*
+scripts/tmp-*
+scripts/d11-*
+scripts/inspect-asar*
+scripts/inspect-wp1*
+scripts/recon*
+scripts/patch-proposals-test.js
+scripts/check-source-and-proposals.js
+scripts/run-full-test-tail.cjs
+docs/.tmp-*
+
+# Stray esbuild bundle at repo root (real preload builds to dist/main/).
+/preload.js
+
+# Backup copies of source files — keep sources clean.
+*.save

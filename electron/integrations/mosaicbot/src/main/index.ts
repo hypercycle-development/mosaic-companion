@@ -18,7 +18,9 @@ import { httpChannelPlugin } from "./channels/adapters/http.js";
 import { loadSkillEntries, defaultSkillSources } from "./skills/loader.js";
 import { buildEligibilityContext, buildSkillSnapshot, resolveSkillCommand } from "./skills/registry.js";
 import { getMemoryManager } from "./memory/index.js";
-import { callActiveLLM } from "./llm.js";
+import { callActiveLLM, callActiveLLMMessages } from "./llm.js";
+import { startTaskRunner } from "./tasks/wire.js";
+import { runSkillTurn, buildHeartbeatSystemPrompt, type ChatMessage } from "./skills/agentTurn.js";
 import {
   extractKeywords,
   type CuratorCandidate,
@@ -310,9 +312,10 @@ export async function initMosaicBot(): Promise<MosaicBotHandle> {
 
     onReply: async ({ agentId, now, prompt }) => {
       console.log(`[Heartbeat] ${agentId} @ ${now.toISOString()}`);
+      const system = await buildHeartbeatSystemPrompt(skillSnapshot);
       const reply = await callActiveLLM(
         prompt,
-        "You are a proactive assistant. If nothing requires urgent attention, reply with exactly: HEARTBEAT_OK",
+        system,
       );
       return reply ?? "HEARTBEAT_OK";
     },
@@ -339,21 +342,64 @@ export async function initMosaicBot(): Promise<MosaicBotHandle> {
     },
   });
 
-  // 5. IPC handlers
+  // 5. Task Runner (Etappe 1 — docs/task-runner-integration-plan.md)
+  // Persistent queue + scheduler loops for "main". Execution goes through
+  // callActiveLLM (wire.ts adds the I6 hard timeout); results are delivered
+  // over the same ipc channel the heartbeat uses. The queue starts empty —
+  // tasks enter via the heartbeat TASK-parser (next milestone) and the
+  // tasks:* IPC surface (Etappe 2).
+  const tasks = await startTaskRunner({
+    dbPath: path.join(APP_DIR, "tasks.sqlite"),
+    agentIds: ["main"],
+    execute: async (task, signal) =>
+      callActiveLLM(task.prompt, undefined, task.agentId, signal),
+    deliver: async (task, result) => {
+      await deliverMessage({
+        cfg: config,
+        channel: "ipc",
+        to: "renderer",
+        text: `[Task] ${task.title}\n\n${result}`,
+      });
+    },
+    onEvent: (evt) => {
+      console.log(
+        `[TaskRunner] ${evt.taskId} → ${evt.status}`,
+        evt.reason ?? "",
+        evt.preview ?? "",
+      );
+    },
+  });
+
+  // 6. IPC handlers
 
   // Renderer sends a user message
   ipcMain.handle("agent:send", async (event: IpcMainInvokeEvent, text: string) => {
     if (!isTrustedRenderer(event)) deny();
     const match = resolveSkillCommand(text, skillSnapshot.commandSpecs);
-    if (match) {
-      console.log(`[Skill] ${match.spec.skillName}`, match.args);
-      return { type: "skill", skill: match.spec.skillName, args: match.args };
+    if (match) console.log(`[Skill] ${match.spec.skillName}`, match.args);
+
+    const callLLM = async (messages: ChatMessage[]): Promise<string> => {
+      const reply = await callActiveLLMMessages(messages);
+      if (reply === null) throw new Error("NO_ACTIVE_AGENT");
+      return reply;
+    };
+
+    try {
+      const result = await runSkillTurn({
+        snapshot: skillSnapshot,
+        userTask: text,
+        callLLM,
+        explicitInvocation: match
+          ? { skill: match.spec.skillName, args: match.args ?? "" }
+          : null,
+      });
+      return { type: "reply", text: result.reply, activation: result.activation };
+    } catch (e) {
+      if ((e as Error).message === "NO_ACTIVE_AGENT") {
+        return { type: "error", text: "No active AI agent configured. Open Settings → AI Agents." };
+      }
+      throw e;
     }
-    const reply = await callActiveLLM(text);
-    if (reply === null) {
-      return { type: "error", text: "No active AI agent configured. Open Settings → AI Agents." };
-    }
-    return { type: "reply", text: reply };
   });
 
   // Memory search — called by renderer or agent pipeline
@@ -394,9 +440,46 @@ export async function initMosaicBot(): Promise<MosaicBotHandle> {
     return skillSnapshot.commandSpecs.map((s) => ({ name: s.name, description: s.description }));
   });
 
+  // Enqueue a task (Etappe 1 — docs/task-runner-integration-plan.md).
+  // Renderer-originated → origin "user" → queued immediately (I7 only gates
+  // heartbeat-originated tasks). agentId is fixed to "main": the only agent
+  // with a scheduler loop in this stage. Fail-closed input validation.
+  ipcMain.handle(
+    "tasks:enqueue",
+    async (
+      event: IpcMainInvokeEvent,
+      input: { title?: unknown; prompt?: unknown; priority?: unknown },
+    ) => {
+      if (!isTrustedRenderer(event)) deny();
+      if (
+        typeof input?.title !== "string" ||
+        !input.title.trim() ||
+        typeof input?.prompt !== "string" ||
+        !input.prompt.trim()
+      ) {
+        throw new Error("tasks:enqueue requires non-empty title and prompt");
+      }
+      const priority =
+        input.priority === 0 ||
+        input.priority === 1 ||
+        input.priority === 2 ||
+        input.priority === 3
+          ? input.priority
+          : undefined;
+      return tasks.queue.enqueue({
+        agentId: "main",
+        title: input.title.trim(),
+        prompt: input.prompt.trim(),
+        ...(priority !== undefined ? { priority } : {}),
+        origin: "user",
+      });
+    },
+  );
+
   return {
     async stop() {
       heartbeat.stop();
+      await tasks.stop();
       await memory.close();
     },
   };

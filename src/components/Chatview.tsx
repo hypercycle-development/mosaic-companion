@@ -38,6 +38,8 @@ import {
   resolveSafeToolName,
 } from "../services/ActionParser";
 import type { OpenAIToolDef, StreamedToolCall } from "../services/AIService";
+import { validateToolArgs } from "../services/toolArgs";
+import { truncateToolOutput } from "../services/toolOutput";
 import ReactMarkdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import { INTERNAL_SETTINGS_URL } from "../types/types";
@@ -278,25 +280,46 @@ const stripSystemContext = (msgs: ChatMessage[]): ChatMessage[] =>
 // Context economy — keep per-request token usage flat as sessions grow
 // =============================================================================
 
-/** Tool outputs above this size are truncated before entering the model context */
-const TOOL_OUTPUT_LIMIT = 8000;
-
 /** Max messages sent verbatim to the model; older turns are compacted */
 const MESSAGE_WINDOW = 16;
 
 /**
- * Truncate oversized tool results before they enter the model context.
- * Honest notice: the model only gets the head plus the original size —
- * re-run the tool with narrower arguments if the tail is needed.
+ * Native repeat-call guard: identical tool calls (same name + same
+ * canonicalized arguments) within one processAIResponse run are allowed; any
+ * further identical call signals a model loop. The guard injects a tool
+ * error telling the model to stop and change approach instead of recursing
+ * again with the same call.
+ * REPEAT_CALL_LIMIT = 2 → 1st and 2nd identical call execute, 3rd is
+ * suppressed.
  */
-const truncateToolOutput = (text: string, toolName: string): string => {
-  if (!text || text.length <= TOOL_OUTPUT_LIMIT) return text;
-  const safeName = (toolName || "tool").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
-  return (
-    text.slice(0, TOOL_OUTPUT_LIMIT) +
-    `\n\n[Tool output from ${safeName} truncated: showing first ${TOOL_OUTPUT_LIMIT} of ${text.length} chars. If you need more, call the tool again with narrower arguments.]`
-  );
+const REPEAT_CALL_LIMIT = 2;
+
+/**
+ * Max model rounds (depth) in one processAIResponse run. Each round may
+ * execute tools; the depth count spans every recursive call. Chosen well
+ * above realistic multi-step tasks so the guard only trips on runaway runs —
+ * the REPEAT_CALL_LIMIT guard above already stops true loops (identical
+ * calls) after 2 attempts, so this cap is a backstop, not the loop guard.
+ */
+const MAX_TOOL_ROUNDS = 40;
+
+/** Deterministic string form of a JSON value: keys sorted, whitespace-insensitive */
+const canonicalizeArgs = (args: unknown): string => {
+  if (args === null || typeof args !== "object") return JSON.stringify(args) ?? "null";
+  if (Array.isArray(args)) return `[${args.map(canonicalizeArgs).join(",")}]`;
+  return `{${Object.entries(args as Record<string, unknown>)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${JSON.stringify(k)}:${canonicalizeArgs(v)}`)
+    .join(",")}}`;
 };
+
+/** Fingerprint for the repeat-call guard: tool name + canonicalized arguments */
+const toolCallFingerprint = (name: string, args: unknown): string =>
+  `${name}::${canonicalizeArgs(args)}`;
+
+// Tool-output truncation moved to src/services/toolOutput.ts (WP3: JSON-safe
+// envelope). truncateToolOutput is imported above — same name, same contract,
+// plus JSON-safe handling of oversized tool results.
 
 /**
  * Compact older conversation turns so long sessions don't re-send every
@@ -736,16 +759,46 @@ export const ChatView: React.FC<ChatViewProps> = ({
     currentSession: ChatSession,
     currentMessages: ChatMessage[],
     depth: number = 0,
-    nativeTools?: OpenAIToolDef[]
+    nativeTools?: OpenAIToolDef[],
+    // Repeat-call guard state: created on the outermost invocation, then
+    // passed unchanged through every recursive call so counts span the run.
+    toolCallCounts: Map<string, number> = new Map<string, number>()
   ) => {
-    if (depth > 10) {
-      console.warn("Max recursion depth reached");
+    if (depth > MAX_TOOL_ROUNDS) {
+      console.warn("Max tool rounds reached");
+      // Visible stop: the run was halted by the recursion guard, not
+      // completed. Mirror the appendError persist pattern so the notice
+      // survives reopening, and return before any new model call or
+      // tool execution.
+      setStreamingContent("");
+      const limitMsg: ChatMessage = {
+        id: `msg-${Date.now()}`,
+        role: "assistant",
+        content:
+          `⚠️ Oppgaven ble avbrutt fordi maksimal grense på ${MAX_TOOL_ROUNDS} verktøyrunder ble nådd. Resultatet er ikke bekreftet som fullført.`,
+        timestamp: Date.now(),
+        agentId: selectedAgent!.id,
+      };
+      const limitSession = {
+        ...currentSession,
+        messages: [...stripSystemContext(currentSession.messages), limitMsg],
+        updatedAt: Date.now(),
+      };
+      setSessions((prev) =>
+        prev.map((s) => (s.id === currentSession.id ? limitSession : s)),
+      );
+      await saveSession(limitSession);
       setIsGenerating(false);
       return;
     }
 
     let fullResponse = "";
     let nativeToolCalls: StreamedToolCall[] | null = null;
+
+    // Native repeat-call guard state (toolCallCounts) arrives via the
+    // signature: a fresh Map is created only when none was passed in
+    // (outermost invocation); every recursive call reuses the same Map
+    // object. Keyed by toolCallFingerprint, value = execution count.
 
     // Guard against double-append: onError may fire AND handleStream may
     // rethrow, landing us in the outer catch for the same failure.
@@ -828,8 +881,44 @@ export const ChatView: React.FC<ChatViewProps> = ({
             // Execute all tool calls and build tool-result messages
             const toolMsgs: ChatMessage[] = [];
             for (const tc of nativeToolCalls) {
-              let args: Record<string, unknown> = {};
-              try { args = JSON.parse(tc.arguments || "{}"); } catch {}
+              // WP2: validate raw JSON args against the tool's schema BEFORE
+              // executing. Invalid args become a tool-error message fed back
+              // to the model instead of silently executing with {}.
+              const argSchema = nativeTools?.find(
+                (t) => t.function.name === tc.name,
+              )?.function?.parameters;
+              const validated = validateToolArgs(tc.arguments, argSchema);
+              if (!validated.ok) {
+                toolMsgs.push({
+                  id: `msg-${Date.now()}-${tc.id}`,
+                  role: "tool",
+                  content: `[Tool argument error] ${(validated as import("../services/toolArgs").InvalidToolArgs).error}. Re-issue the ${tc.name} call with valid JSON arguments matching the tool schema.`,
+                  timestamp: Date.now(),
+                  agentId: selectedAgent!.id,
+                  toolCallId: tc.id,
+                });
+                continue;
+              }
+              const args = validated.args;
+
+              // Native repeat-call guard: the same tool + arguments already
+              // executed REPEAT_CALL_LIMIT times in this run means the model
+              // is looping. Feed back a tool error instead of executing again.
+              const fingerprint = toolCallFingerprint(tc.name, args);
+              const priorCount = toolCallCounts.get(fingerprint) ?? 0;
+              if (priorCount >= REPEAT_CALL_LIMIT) {
+                toolMsgs.push({
+                  id: `msg-${Date.now()}-${tc.id}`,
+                  role: "tool",
+                  content: `[Repeat-call guard] ${tc.name} has already been called ${priorCount} times with identical arguments in this run. Do not repeat the call. Summarize what you have and answer the user with the data already collected, or change approach.`,
+                  timestamp: Date.now(),
+                  agentId: selectedAgent!.id,
+                  toolCallId: tc.id,
+                });
+                continue;
+              }
+              toolCallCounts.set(fingerprint, priorCount + 1);
+
               const { server: tcServer, tool: tcTool } = resolveSafeToolName(tc.name);
               const result = await executeToolCall(
                 { type: "TOOL_CALL", params: { server: tcServer, tool: tcTool, args }, cleanResponse: "" },
@@ -893,7 +982,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
             ]);
 
-            await processAIResponse(nextSession, aiMessages, depth + 1, nativeTools);
+            await processAIResponse(nextSession, aiMessages, depth + 1, nativeTools, toolCallCounts);
             return;
           }
 
@@ -990,7 +1079,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                cleanedAssistantMsg,
                toolMsg,
              ]);
-             await processAIResponse(nextSession, aiMessages, depth + 1, nativeTools);
+             await processAIResponse(nextSession, aiMessages, depth + 1, nativeTools, toolCallCounts);
              return;
           }
 
@@ -1121,6 +1210,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
         if (supportsNativeTools) {
           try {
             nativeTools = await getOpenAITools(mcpServers, selectedAgent.allowedServers);
+
+            // TEMP: MiniMax diagnostic — omit tools with empty properties.
+            if (selectedAgent.model === "MiniMax-M3.1-Flash" && nativeTools) {
+              nativeTools = nativeTools.filter((tool) => {
+                const properties = tool.function.parameters?.properties;
+                return (
+                  !properties ||
+                  typeof properties !== "object" ||
+                  Object.keys(properties).length > 0
+                );
+              });
+            }
+ 
           } catch (e) {
             console.error("Failed to build native tools:", e);
           }
@@ -1135,6 +1237,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
               `If no tool is available for the request, say so — do not guess.`,
           );
 
+                    // MiniMax-specific task scope and tool-use discipline.
+          if (selectedAgent.model === "MiniMax-M3.1-Flash") {
+            systemPrompts.push(
+              `MINIMAX TASK SCOPE RULES:
+1. Follow the user's latest request exactly. Do not expand it into related or unrelated tasks.
+2. Use only the minimum number of tool calls necessary to answer the request.
+3. Do not inspect Vault, workhouse files, memories, logs, protocols, or other resources unless explicitly requested or directly necessary.
+4. Do not repeat a tool call when its result already provides the required information.
+5. Do not fetch additional market data, news, analytics, or background information unless requested.
+6. Once the requested task is completed, stop calling tools and provide the answer immediately.
+7. Never create follow-up tasks for yourself or continue exploring just because more tools are available.
+8. Never write, modify, or delete data unless the user explicitly requests that action.`
+            );
+          }
           // 1. MCP Context — only for providers WITHOUT native tool calling
           //    (native providers receive the same tools via the API `tools` field).
           //    Same per-agent server filter as the native path, so "Tool access"

@@ -7,8 +7,19 @@ contextBridge.exposeInMainWorld("agent", {
     ipcRenderer.invoke("heartbeat:trigger", agentId),
   listSkills: () =>
     ipcRenderer.invoke("skills:list"),
+  tasks: {
+    enqueue: (input: { title: string; prompt: string; priority?: 0 | 1 | 2 | 3 }) =>
+      ipcRenderer.invoke("tasks:enqueue", input),
+  },
   onMessage: (cb: (msg: { to: string; text: string; channel: string }) => void) => {
-    ipcRenderer.on("agent:message", (_e, msg) => cb(msg));
+    const handler = (
+      _e: Electron.IpcRendererEvent,
+      msg: { to: string; text: string; channel: string }
+    ) => cb(msg);
+    ipcRenderer.on("agent:message", handler);
+    return () => {
+      ipcRenderer.removeListener("agent:message", handler);
+    };
   },
 });
 

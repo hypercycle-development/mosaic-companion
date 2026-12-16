@@ -71,9 +71,10 @@ export const MosaicBotPanel: React.FC = () => {
     load();
   }, []);
 
-  // Subscribe to agent messages (runs once; listener accumulates messages)
+  // Subscribe to agent messages (runs once; unsubscribe on unmount so
+  // StrictMode double-mounts don't accumulate duplicate listeners)
   useEffect(() => {
-    window.agent?.onMessage((msg) => {
+    const unsubscribe = window.agent?.onMessage((msg) => {
       setMessages((prev) => [
         ...prev,
         {
@@ -85,6 +86,7 @@ export const MosaicBotPanel: React.FC = () => {
         },
       ]);
     });
+    return () => unsubscribe?.();
   }, []);
 
   // Auto-scroll feed when new messages arrive
@@ -128,6 +130,9 @@ export const MosaicBotPanel: React.FC = () => {
               receivedAt: new Date(),
             },
           ]);
+          if (result.activation) {
+            setLastSendResult(`Skill used: /${result.activation.skill}${result.activation.args ? ` (${result.activation.args})` : ""}`);
+          }
         } else if (result.type === "error") {
           setLastSendResult(result.text ?? "Error");
         }

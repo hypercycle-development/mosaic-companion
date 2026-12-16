@@ -916,7 +916,7 @@ const loadPendingProposals = async (): Promise<PendingProposal[]> => {
   if (!api?.listProposals) return [];
   try {
     const list = await api.listProposals("pending");
-    return (list ?? []) as PendingProposal[];
+    return ((list ?? []) as Array<PendingProposal & { status?: string }>).filter((proposal) => proposal.status === "pending");
   } catch (err) {
     console.error("[VaultPage] Failed to load proposals:", err);
     return [];

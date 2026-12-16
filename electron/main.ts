@@ -236,6 +236,14 @@ if (process.env.MOSAIC_USER_DATA_DIR) {
 let mainWindow: BrowserWindow | null = null;
 let secureImportWindow: BrowserWindow | null = null;
 
+// Keep one resume listener for the current main window.
+powerMonitor.on("resume", () => {
+  const win = mainWindow;
+  if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+    win.reload();
+  }
+});
+
 function isTrustedMainRenderer(event: IpcMainInvokeEvent | IpcMainEvent): boolean {
   const win = mainWindow;
   return !!win &&
@@ -344,15 +352,10 @@ function createWindow(urlToLoad: string | null = null): BrowserWindow {
   win.on('focus', () => broadcastAddonEvent('window:focus-changed', { focused: true }));
   win.on('blur', () => broadcastAddonEvent('window:focus-changed', { focused: false }));
 
-  // Handle loss of CSS syles after hibernation (Mac)
-  powerMonitor.on('resume', () => {
-    if (win) {
-      // Force reload to re-apply CSS
-      win.reload()
-    }
-  })
-
   mainWindow = win;
+  win.on("closed", () => {
+    if (mainWindow === win) mainWindow = null;
+  });
 
   const isAgentAllowedForServer = (agentId: string, serverName: string): boolean => {
     try {
@@ -394,12 +397,12 @@ app.on('second-instance', (_event, _commandLine, _workingDirectory) => {
 function recreateWindow(): void {
   if (!mainWindow) return;
 
-  const currentURL = mainWindow.webContents.getURL();
   const bounds = mainWindow.getBounds();
 
   mainWindow.close();
 
-  const newWin = createWindow(currentURL);
+  // Always return to the app's local renderer entry point.
+  const newWin = createWindow();
   newWin.setBounds(bounds);
 
   console.log("Window recreated with new titleBarStyle");

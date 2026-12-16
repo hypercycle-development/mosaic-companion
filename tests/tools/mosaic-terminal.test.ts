@@ -140,6 +140,37 @@ async function main(): Promise<void> {
   }
   assert.equal(childAlive, false, "Child process should be stopped with its process group");
 
+  // wait_for_process: ownership, validation and blocking-until-exit behavior.
+  const wait = module.tools.find((tool) => tool.name === "wait_for_process")!;
+
+  const waitMissing = await wait.handler({}, { agentId: "agent-a" });
+  assert.equal(waitMissing.code, "INVALID_REQUEST");
+
+  const waitOther = await wait.handler({ processId }, { agentId: "agent-b" });
+  assert.equal(waitOther.code, "FORBIDDEN");
+
+  const waitStart = await start.handler({
+    executable: "node",
+    args: ["-e", "setTimeout(() => { console.log('wait-done'); }, 400);"],
+    cwd: scratchName,
+  }, { agentId: "agent-a" });
+  assert.equal(waitStart.success, true);
+  const waitProcessId = (waitStart.data as { processId: string }).processId;
+
+  const waited = await wait.handler({ processId: waitProcessId }, { agentId: "agent-a" });
+  assert.equal(waited.success, true);
+  const waitedData = waited.data as { status: string; output: string; exitCode: number | null };
+  assert.equal(waitedData.status, "exited");
+  assert.equal(waitedData.exitCode, 0);
+  assert.ok(waitedData.output.includes("wait-done"), "wait_for_process should return full output after exit");
+
+  // Waiting on an already-exited process returns immediately with the same payload.
+  const waitedAgain = await wait.handler({ processId: waitProcessId }, { agentId: "agent-a" });
+  assert.equal(waitedAgain.success, true);
+  assert.equal((waitedAgain.data as { status: string }).status, "exited");
+
+  console.log("PASS: MosaicTerminal wait_for_process blocks to exit and enforces ownership");
+
   await module.cleanup();
 
   console.log("PASS: MosaicTerminal validation, output, ownership and stop");

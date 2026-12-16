@@ -146,3 +146,33 @@ export type VaultEntrySource =
 export interface VaultEntryWithSource extends VaultEntry {
   source?: VaultEntrySource;
 }
+
+// =============================================================================
+// Vault Write-server — intent contract (vault-write-server-design rev 5, §3)
+// =============================================================================
+
+/**
+ * The kinds an agent may propose (§3.1, D6). Nothing else.
+ *
+ * `delete`, `link` and `merge` exist in the contract space but are reserved
+ * (§3.2): they are never agent rights, and `parseIntent` rejects them from
+ * agent context with a reason that points the right way (§0.1).
+ */
+export type VaultWriteIntentKind = "create" | "update";
+
+/** Base for intents that target an existing entry (§3.1). */
+interface WriteIntentBase {
+  boxId: string;
+  /**
+   * The entry's monotone revision counter as read by the server at submission.
+   * Monotone per entry (not per box), starts at 1 on create (§3.3). Set by the
+   * server — an agent-supplied value is rejected, otherwise an agent could
+   * claim a revision it has never seen.
+   */
+  baseRevision: number;
+}
+
+/** What an agent may propose (D6). Nothing else. */
+export type VaultWriteIntent =
+  | { kind: "create"; boxId: string; label?: string; content: string }
+  | ({ kind: "update"; entryId: string; label?: string; content: string } & WriteIntentBase);
