@@ -70,6 +70,7 @@ against what your manifest declared and the user approved at install.
 | `mcp.listServers` / `mcp.listTools` | `mcp:read` |
 | `mcp.callTool` | `mcp:call` |
 | `nodes.*` | `nodes:read` |
+| `vault.createBox` / `vault.openBox` | `vault:write` |
 | `buckets.write` / `buckets.clear` | `buckets:publish` |
 | `buckets.list` / `buckets.read` | none — see below |
 | `getUserMedia` camera / microphone | `media:camera` / `media:microphone` — not an `addonAPI` method, see [Camera and microphone](#camera-and-microphone) |
@@ -86,9 +87,13 @@ separate grant the user makes against that named bucket, revocable in Settings,
 and checked in the main process on every call. Declaring `buckets.reads` in your
 manifest gets you nothing on its own — it only makes a connection *offerable*.
 
-`wallet:sign`, `agents:delete`, `vault:read`, `vault:write` and `notifications`
+`wallet:sign`, `agents:delete`, `vault:read` and `notifications`
 are **reserved**: they are refused when the manifest is validated, so an add-on
 declaring one never installs.
+
+`vault:write` is narrow on purpose: it lets an add-on **create a new Box** with
+initial entries and open a Box in Vault's UI. An add-on cannot list, read, edit
+or delete existing Boxes or entries, and cannot assign a Box to a companion.
 
 ---
 
@@ -182,6 +187,47 @@ you subscribe.
 > **Do not design around either channel.** If you need to know that the node list
 > or the MCP tool set has changed, poll `nodes.list()` or `mcp.listTools(serverId)`.
 
+
+## `vault`
+
+Requires `vault:write`. Create-only and UI-navigation only — there is no
+read/list method, and Agent Access stays with the user in Mosaic Vault.
+
+| Method | Permission |
+| --- | --- |
+| `createBox(input)` | `vault:write` |
+| `openBox(boxId)` | `vault:write` |
+
+```js
+const box = await window.addonAPI.vault.createBox({
+  name: "My Pack",
+  description: "Reference notes for this companion",
+  entries: [
+    { label: "index", content: "# My Pack index\n..." },
+    { label: "skill-a", content: "# Skill A\n..." },
+  ],
+});
+// → { id: "box-...", name: "My Pack", entryCount: 2 }
+
+// Opens Vault with this Box expanded on its Agent Access tab (UI only).
+await window.addonAPI.vault.openBox(box.id);
+```
+
+`input.name` is required (trimmed, unique case-insensitively against existing
+Boxes, max 200 chars). `input.description` is optional (max 2000 chars).
+`input.entries` is optional: at most 200 entries, each with non-empty `content`
+and optional `label`; entry content is capped at 2 MB each and 10 MB total.
+Returned Boxes use `sourceType: "import"`.
+
+Creation is atomic: either the Box and all its entries are written, or nothing
+is. Duplicate names and validation failures throw; use `addonAPI.parseError`.
+A call cannot modify an existing Box; to update one, the user does that in
+Vault (or the add-on creates a new Box under a different name). Creation also
+refreshes Mosaic's Vault view live if it is already open.
+
+`openBox(boxId)` switches Mosaic to Vault and opens that Box on its **Agent
+Access** tab so the user can pick a companion. It returns `null` and never
+reads Box content or grants access itself.
 
 ## `buckets`
 

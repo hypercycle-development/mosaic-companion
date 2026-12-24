@@ -157,6 +157,93 @@ export function addBox(
   return { ...result, box };
 }
 
+/**
+ * Create a box together with its initial entries in one operation.
+ *
+ * Used by the add-on `vault.createBox` API: the box index and content file
+ * are written as a pair, and if saving the index fails the freshly-written
+ * content file is removed so a failed call leaves no orphan behind. No
+ * existing box or entry is ever modified.
+ */
+export function createBoxWithEntries(input: {
+  name: string;
+  description?: string;
+  entries?: Array<{ content: string; label?: string }>;
+}): { success: boolean; box?: VaultBox; entryCount?: number; error?: string } {
+  const name = typeof input?.name === "string" ? input.name.trim() : "";
+  if (!name) return { success: false, error: "Box name is required" };
+  if (name.length > 200) return { success: false, error: "Box name is too long (max 200 characters)" };
+  const description = typeof input.description === "string" ? input.description.trim() : "";
+  if (description.length > 2000) return { success: false, error: "Box description is too long (max 2000 characters)" };
+
+  const rawEntries = Array.isArray(input.entries) ? input.entries : [];
+  if (rawEntries.length > 200) return { success: false, error: "Too many entries (max 200)" };
+  const entriesInput: Array<{ content: string; label?: string }> = [];
+  let totalChars = 0;
+  for (let i = 0; i < rawEntries.length; i += 1) {
+    const raw = rawEntries[i];
+    const content = typeof raw?.content === "string" ? raw.content.trim() : "";
+    if (!content) return { success: false, error: `Entry ${i + 1} content cannot be empty` };
+    if (content.length > 2_000_000) return { success: false, error: `Entry ${i + 1} is too large` };
+    totalChars += content.length;
+    if (totalChars > 10_000_000) return { success: false, error: "Box content is too large (max 10 MB)" };
+    const label = typeof raw?.label === "string" ? raw.label.trim() : "";
+    if (label.length > 500) return { success: false, error: `Entry ${i + 1} label is too long` };
+    entriesInput.push(label ? { content, label } : { content });
+  }
+
+  const vault = loadVault();
+  if (vault.boxes.some((b) => b.name.toLowerCase() === name.toLowerCase())) {
+    return { success: false, error: `A box named "${name}" already exists` };
+  }
+
+  const now = Date.now();
+  let boxId = `box-${now}`;
+  let suffix = 1;
+  while (vault.boxes.some((b) => b.id === boxId)) {
+    boxId = `box-${now}-${suffix}`;
+    suffix += 1;
+  }
+  const box: VaultBox = {
+    id: boxId,
+    name,
+    description: description || undefined,
+    sourceType: "import",
+    createdAt: now,
+    updatedAt: now,
+  };
+  const entries: VaultEntry[] = entriesInput.map((entry, i) => ({
+    id: `entry-${now}-${i}`,
+    ...(entry.label ? { label: entry.label } : {}),
+    content: entry.content,
+    createdAt: now,
+    updatedAt: now,
+  }));
+
+  let contentWritten = false;
+  if (entries.length > 0) {
+    ensureContentDir();
+    try {
+      const record = plaintextRecord(boxId, entries);
+      writeFileAtomic(boxContentPath(boxId), record.json);
+      contentWritten = true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return { success: false, error: msg };
+    }
+  }
+
+  vault.boxes.push(box);
+  const saved = saveVault(vault);
+  if (!saved.success) {
+    if (contentWritten) {
+      try { fs.unlinkSync(boxContentPath(boxId)); } catch { /* best-effort cleanup */ }
+    }
+    return saved;
+  }
+  return { success: true, box, entryCount: entries.length };
+}
+
 /** Update an existing box (partial update). */
 export function updateBox(
   id: string,

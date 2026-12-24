@@ -34,6 +34,7 @@ import { methods as agentsMethods } from "./agents";
 import { methods as mcpMethods } from "./mcp";
 import { methods as bucketsMethods } from "./buckets";
 import { methods as nodesMethods } from "./nodes";
+import { methods as vaultMethods } from "./vault";
 
 const NAMESPACES: Record<string, ApiNamespace> = {
   buckets: bucketsMethods,
@@ -50,6 +51,7 @@ const NAMESPACES: Record<string, ApiNamespace> = {
   agents: agentsMethods,
   mcp: mcpMethods,
   nodes: nodesMethods,
+  vault: vaultMethods,
 };
 
 interface InvokePayload {

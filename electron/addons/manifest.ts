@@ -175,6 +175,9 @@ export const PERMISSION_VOCABULARY: readonly string[] = [
   // addon holding it reads a folder only once the user has granted that folder
   // to it on the Access screen, and the grant is re-checked on every call.
   "folders:read",
+  // Create new Vault Boxes with initial entries. Deliberately does NOT grant
+  // reading or modifying existing Boxes, or assigning Agent Access.
+  "vault:write",
 ];
 
 /** The permission each kind of capture (Electron's `mediaTypes`) needs. */
@@ -193,7 +196,6 @@ export const RESERVED_PERMISSIONS: readonly string[] = [
   "wallet:sign",
   "agents:delete",
   "vault:read",
-  "vault:write",
   "notifications",
 ];
 

@@ -189,6 +189,14 @@ const addonAPI = {
     list: () => invoke("nodes", "list"),
     getSavedAims: (license?: string) => invoke("nodes", "getSavedAims", license),
   },
+  vault: {
+    createBox: (input: {
+      name: string;
+      description?: string;
+      entries?: Array<{ content: string; label?: string }>;
+    }) => invoke("vault", "createBox", input),
+    openBox: (boxId: string) => invoke("vault", "openBox", boxId),
+  },
   buckets: {
     write: (bucketId: string, items: Array<{ id: string; data: unknown }>) =>
       invoke("buckets", "write", bucketId, items),

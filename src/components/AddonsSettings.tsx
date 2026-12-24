@@ -68,6 +68,7 @@ const PERMISSION_WORDING: Record<string, string> = {
   // nothing. It lets the addon be offered a folder on the Access screen, and
   // the user grants one there or does not.
   "folders:read": "Ask for read access to folders you choose to share",
+  "vault:write": "Create new Vault Boxes with content and open them in Vault (cannot read or change existing Boxes or grant Agent Access)",
 };
 
 function describePermission(p: string): string {

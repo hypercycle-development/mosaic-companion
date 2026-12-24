@@ -436,6 +436,17 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ) => ipcRenderer.invoke("vault:update-entry", boxId, entryId, updates),
     deleteEntry: (boxId: string, entryId: string) =>
       ipcRenderer.invoke("vault:delete-entry", boxId, entryId),
+    onChanged: (callback: () => void) => {
+      const handler = () => callback();
+      ipcRenderer.on("vault:changed", handler);
+      return () => ipcRenderer.removeListener("vault:changed", handler);
+    },
+    onOpen: (callback: (payload: { boxId: string; tab?: "access" | "content" }) => void) => {
+      const handler = (_event: IpcRendererEvent, payload: { boxId: string; tab?: "access" | "content" }) =>
+        callback(payload);
+      ipcRenderer.on("vault:open", handler);
+      return () => ipcRenderer.removeListener("vault:open", handler);
+    },
   },
   // Grants — folder access held by agents and addons. Making one is two calls:
   // `pickFolder` opens the picker in the main process and is the only way a
