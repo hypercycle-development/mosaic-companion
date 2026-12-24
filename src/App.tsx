@@ -13,6 +13,7 @@ import {
   INTERNAL_CHAT_URL,
   INTERNAL_MULTI_CHAT_URL,
   INTERNAL_ONBOARDING_URL,
+  INTERNAL_VAULT_URL,
   INTERNAL_SETTINGS_URL,
   Tab,
 } from "./types/types";
@@ -325,6 +326,29 @@ function App() {
     sessionStorage.setItem("pendingChatMessage", text);
     navigateTo(INTERNAL_CHAT_URL);
   };
+
+  // Open Vault from an add-on, optionally focusing one Box on a given tab.
+  useEffect(() => {
+    if (!window.electronAPI?.vault?.onOpen) return;
+    return window.electronAPI.vault.onOpen((payload) => {
+      if (payload?.boxId) {
+        try {
+          sessionStorage.setItem(
+            "vault_pending_focus",
+            JSON.stringify({ boxId: payload.boxId, tab: payload.tab === "access" ? "access" : "content" }),
+          );
+        } catch {
+          // sessionStorage unavailable; the custom event still reaches a mounted page
+        }
+      }
+      navigateTo(INTERNAL_VAULT_URL);
+      setTimeout(() => {
+        if (payload?.boxId) {
+          window.dispatchEvent(new CustomEvent("vault:open-requested", { detail: payload }));
+        }
+      }, 0);
+    });
+  }, [activeTabId, activeTab.history.present, activeTab.history.past.length, activeTab.history.future.length]);
 
   // Keyboard shortcut for command palette only
   useEffect(() => {

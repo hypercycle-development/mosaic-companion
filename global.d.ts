@@ -362,6 +362,8 @@ declare global {
           error?: string;
         }>;
         deleteEntry: (boxId: string, entryId: string) => Promise<{ success: boolean; error?: string }>;
+        onChanged: (callback: () => void) => () => void;
+        onOpen: (callback: (payload: { boxId: string; tab?: "access" | "content" }) => void) => () => void;
       };
 
       /**

@@ -124,16 +124,18 @@ users, and something a user sees before they install.
 
 **Available:** `wallet:read` · `agents:read` · `agents:write` · `mcp:read` ·
 `mcp:call` · `nodes:read` · `shell:open-external` · `media:camera` ·
-`media:microphone`
+`media:microphone` · `vault:write`
 
 **Reserved — rejected at install:** `wallet:sign` · `agents:delete` ·
-`vault:read` · `vault:write` · `notifications`
+`vault:read` · `notifications`
 
 > **These are not permissions you can request and be refused.**
 > They are refused outright at install time. An add-on cannot sign with the
 > user's wallet and cannot read their Vault — not by policy, but because the
 > request is rejected before anything runs. The names exist so they stay stable
-> if they ever ship.
+> if they ever ship. `vault:write` only **creates new Boxes** with initial entries
+and opens them in Vault's UI; it cannot read or change existing Boxes or grant
+Agent Access.
 
 ## 5. Build it and run it
 

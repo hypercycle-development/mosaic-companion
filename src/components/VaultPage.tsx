@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
 import {
   Plus,
   Trash2,
@@ -417,20 +417,39 @@ const BoxContentPanel: React.FC<{ box: VaultBox; onEntryCountChange: (count: num
 // Single Box Card
 // =============================================================================
 
+interface BoxFocusRequest {
+  boxId: string;
+  tab: "content" | "access";
+  nonce: number;
+}
+
 const BoxCard: React.FC<{
   box: VaultBox;
   agents: AIAgentConfig[];
+  focusRequest?: BoxFocusRequest | null;
   onDelete: (id: string) => void;
   onUpdate: (
     id: string,
     updates: { name?: string; description?: string; sourceType?: BoxSourceType },
   ) => void;
   onToggleAgentAccess: (agentId: string, boxId: string, hasAccess: boolean) => void;
-}> = ({ box, agents, onDelete, onUpdate, onToggleAgentAccess }) => {
+}> = ({ box, agents, focusRequest, onDelete, onUpdate, onToggleAgentAccess }) => {
   const [isEditing, setIsEditing] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<"content" | "access">("content");
   const [entryCount, setEntryCount] = useState(0);
+  const cardRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!focusRequest || focusRequest.boxId !== box.id) return;
+    setIsEditing(false);
+    setIsExpanded(true);
+    setActiveTab(focusRequest.tab);
+    const timer = setTimeout(() => {
+      cardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [focusRequest, box.id]);
 
   const sourceInfo = SOURCE_LABELS[box.sourceType];
   const accessCount = agents.filter(
@@ -456,7 +475,7 @@ const BoxCard: React.FC<{
   }
 
   return (
-    <div className="bg-gray-900/50 border border-gray-800 rounded-xl overflow-hidden transition-all">
+    <div ref={cardRef} className="bg-gray-900/50 border border-gray-800 rounded-xl overflow-hidden transition-all">
       {/* Header row */}
       <div className="flex items-center gap-3 p-4">
         {/* Icon */}
@@ -612,9 +631,36 @@ export const VaultPage: React.FC<{ onNavigate?: (url: string) => void }> = ({ on
     setIsLoading(false);
   }, []);
 
+  const [focusRequest, setFocusRequest] = useState<BoxFocusRequest | null>(null);
+
   useEffect(() => {
-    loadData();
+    void loadData();
+    const unsubscribe = window.electronAPI?.vault?.onChanged?.(() => {
+      void loadData();
+    });
+    return () => { unsubscribe?.(); };
   }, [loadData]);
+
+  useEffect(() => {
+    const apply = (raw: unknown) => {
+      if (!raw || typeof raw !== "object") return;
+      const p = raw as { boxId?: unknown; tab?: unknown };
+      if (typeof p.boxId !== "string" || !p.boxId) return;
+      try { sessionStorage.removeItem("vault_pending_focus"); } catch { /* ignore */ }
+      setFocusRequest({
+        boxId: p.boxId,
+        tab: p.tab === "access" ? "access" : "content",
+        nonce: Date.now(),
+      });
+    };
+    try {
+      const stored = sessionStorage.getItem("vault_pending_focus");
+      if (stored) apply(JSON.parse(stored));
+    } catch { /* ignore malformed pending state */ }
+    const onEvent = (event: Event) => apply((event as CustomEvent).detail);
+    window.addEventListener("vault:open-requested", onEvent);
+    return () => window.removeEventListener("vault:open-requested", onEvent);
+  }, []);
 
   // ── CRUD handlers ──────────────────────────────────────────────────────────
   const handleAddBox = async (data: {
@@ -828,6 +874,7 @@ export const VaultPage: React.FC<{ onNavigate?: (url: string) => void }> = ({ on
               key={box.id}
               box={box}
               agents={agents}
+              focusRequest={focusRequest}
               onDelete={handleDeleteBox}
               onUpdate={handleUpdateBox}
               onToggleAgentAccess={handleToggleAgentAccess}
